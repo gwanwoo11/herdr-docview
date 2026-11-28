@@ -22,11 +22,12 @@ async function placeFor(target, path) {
   return JSON.parse(r.stdout).path;
 }
 
-// lines: text lines; picture: a local PNG to attach, or null.
-export async function sendToAgent(target, lines, picture, cx) {
+// lines: text lines; picture: { path, what } — a local PNG of the page, or null; after: lines after it.
+export async function sendToAgent(target, lines, picture, cx, after = []) {
   if (!target) throw new Error("Click the terminal you want to send to first");
   const out = [...lines];
-  if (picture) out.push(`picture: ${await placeFor(target, picture)}`);
+  if (picture) out.push(`picture of this ${picture.what} (already rendered, open it to see it): ${await placeFor(target, picture.path)}`);
+  out.push(...after);
   cx.write_to_clipboard(out.join("\n") + "\n");
   command("pane.focus", { pane: target.pane });
   command("terminal.paste");

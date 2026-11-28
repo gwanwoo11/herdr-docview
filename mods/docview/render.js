@@ -103,6 +103,25 @@ export async function renderThumbs(pdf, dir, side = 200, max = 500) {
   return meta.pages;
 }
 
+// The text on page n, for an agent: PDFKit on macOS, pdftotext on Linux, none on Windows.
+const MAC_TEXT = `function run(argv) {
+  ObjC.import("Quartz");
+  var doc = $.PDFDocument.alloc.initWithURL($.NSURL.fileURLWithPath(argv[0]));
+  if (!doc || doc.isNil()) return "";
+  var page = doc.pageAtIndex(Math.max(0, parseInt(argv[1], 10) - 1));
+  var text = page.string;
+  return text.isNil() ? "" : ObjC.unwrap(text);
+}`;
+
+export async function pageText(pdf, page) {
+  const os = localOS();
+  if (os === "windows") return "";
+  const r = os === "macos"
+    ? await run(null, { unix: 'osascript -l JavaScript -e "$1" "$2" "$3"' }, [MAC_TEXT, pdf, page]).catch(() => null)
+    : await run(null, { unix: 'command -v pdftotext >/dev/null && pdftotext -layout -f "$2" -l "$2" "$1" -' }, [pdf, page]).catch(() => null);
+  return r?.code === 0 ? r.stdout.replace(/\r/g, "").replace(/[ \t]+$/gm, "").replace(/\n{3,}/g, "\n\n").trim() : "";
+}
+
 // Picture size from the first bytes: PNG, JPEG, GIF, WebP, BMP, ICO, SVG.
 export function sizeFromBytes(b, ext) {
   const u16 = (i) => b[i] | (b[i + 1] << 8), u16be = (i) => (b[i] << 8) | b[i + 1];

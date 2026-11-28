@@ -13,6 +13,9 @@ import { loadPreview, pageOf, pagesOf, thumbsOf } from "./preview.js";
 import { address } from "./sheet.js";
 import { SheetView } from "./sheetview.js";
 import { placement, renderStrip } from "./strip.js";
+import { pageText } from "./render.js";
+
+const SLIDES = new Set(["ppt", "pptx", "pptm", "pps", "ppsx", "odp", "key"]);
 import { Viewer } from "./viewer.js";
 
 const MAX_ROWS = 3000;
@@ -56,6 +59,7 @@ export default class DocView extends View {
     this.focus = cx.focus_handle();
     this.sheet = new SheetView();
     this.agent = { terminal: null };
+    this.saved = new Map();
     this.tree = new Map();
     this.open = new Set();
     this.preview = { state: "idle" };
@@ -165,9 +169,11 @@ export default class DocView extends View {
 
   // ---- a file ----
 
-  showFile(path, cx) {
-    const source = { on: this.on, path };
+  // restore: { page, sheet } to come back to (switching back to a space).
+  showFile(path, cx, on = this.on, restore = null) {
+    const source = { on, path };
     this.file = source;
+    this.restore = restore;
     const token = ++this.token;
     this.status = null;
     this.code?.release();
@@ -200,6 +206,9 @@ export default class DocView extends View {
         this.status = null;
         cx.notify();
         if (next.kind === "pages") await this.thumbs(next, cx);
+        const page = this.restore?.page;
+        this.restore = null;
+        if (next.kind === "pages" && page > 1 && page <= next.pages) await this.showPage(page, cx, alive);
       } catch (error) {
         if (alive()) this.preview = { state: "error", message: error?.message || "No preview" };
         cx.notify();
@@ -217,6 +226,8 @@ export default class DocView extends View {
     if (next.state === "ready" && next.kind === "sheet") {
       this.sheet.top();
       this.table = null;
+      if (this.restore?.sheet > 0 && this.restore.sheet < next.sheets.length) next = { ...next, sheet: this.restore.sheet };
+      this.restore = null;
     }
     this.preview = next;
     this.status = null;
@@ -258,16 +269,44 @@ export default class DocView extends View {
     this.strip.scroll.scroll_to_item(page - 1);
     const token = this.token, request = (this.request = (this.request ?? 0) + 1);
     const alive = () => this.token === token && this.request === request;
-    cx.spawn(async (cx) => {
-      try {
-        const next = await pageOf(preview.pdf, preview.key, page, preview.pages);
-        if (!alive() || !(await this.viewer.show({ path: next.path, ext: "png", width: next.width, height: next.height }, cx, alive))) return;
-        this.preview = { ...preview, ...next };
-      } catch (error) {
-        if (alive()) notify({ title: "docview", body: error?.message || String(error), level: "error" });
-      }
-      cx.notify();
-    });
+    cx.spawn(async (cx) => { await this.showPage(page, cx, alive); });
+  }
+
+  // Inside a task that redraws this copy: draw page n of the shown document.
+  async showPage(page, cx, alive) {
+    const preview = this.preview;
+    this.strip.scroll.scroll_to_item(page - 1);
+    try {
+      const next = await pageOf(preview.pdf, preview.key, page, preview.pages);
+      if (!alive() || !(await this.viewer.show({ path: next.path, ext: "png", width: next.width, height: next.height }, cx, alive))) return;
+      this.preview = { ...this.preview, ...next };
+    } catch (error) {
+      if (alive()) notify({ title: "docview", body: error?.message || String(error), level: "error" });
+    }
+    cx.notify();
+  }
+
+  // One panel serves every space: each space keeps the file it showed.
+  switchSpace(cx) {
+    const id = spaces().find((s) => s.active)?.id ?? null;
+    if (id === this.spaceId) return;
+    if (this.spaceId !== undefined) {
+      const p = this.preview;
+      this.saved.set(this.spaceId, this.file ? { source: this.file, page: p.page, sheet: p.sheet } : null);
+    }
+    this.spaceId = id;
+    const saved = this.saved.get(id);
+    this.token++;
+    this.table = null;
+    this.code?.release();
+    this.code = null;
+    this.status = null;
+    if (saved) {
+      this.showFile(saved.source.path, cx, saved.source.on, { page: saved.page, sheet: saved.sheet });
+    } else {
+      this.file = null;
+      this.preview = { state: "idle" };
+    }
   }
 
   key(e, cx) {
@@ -325,8 +364,8 @@ export default class DocView extends View {
     cx.spawn(async (cx) => {
       try {
         if (action === "agent") {
-          const { lines, picture } = this.context();
-          await sendToAgent(this.agent.terminal, lines, picture, cx);
+          const { lines, picture, after } = await this.context();
+          await sendToAgent(this.agent.terminal, lines, picture, cx, after);
         } else if (action === "pages") {
           const sheet = this.preview;
           this.status = "Converting with LibreOffice…";
@@ -356,13 +395,16 @@ export default class DocView extends View {
   }
 
   // What "Ask agent" sends: lines an agent reads as context, and a page picture.
-  context() {
+  async context() {
     const p = this.preview, file = this.file, name = baseName(file.path);
     const head = (what) => [`[docview] ${name} — ${what}`, `file: ${file.path} (${where(file)})`];
     if (p.kind === "pages") {
       const sheets = this.table?.sheets;
       const sheet = sheets?.length === p.pages ? `, sheet "${sheets[p.page - 1].name}"` : "";
-      return { lines: head(`page ${p.page} of ${p.pages}${sheet}`), picture: p.path };
+      const what = SLIDES.has(extension(file.path)) ? "slide" : "page";
+      const text = (await pageText(p.pdf, p.page)).slice(0, 3000);
+      const after = text ? [`text on this ${what}:`, ...text.split("\n").map((l) => `  ${l}`)] : [];
+      return { lines: head(`${what} ${p.page} of ${p.pages}${sheet}`), picture: { path: p.path, what }, after };
     }
     if (p.kind === "sheet") {
       const sheet = p.sheets[p.sheet], at = this.sheet.sel;
@@ -479,6 +521,7 @@ export default class DocView extends View {
 
   render(cx) {
     trackTerminal(this.agent);
+    if (!this.fixed) this.switchSpace(cx);
     if (this.pending) { const f = this.pending; this.pending = null; this.showFile(f, cx); }
     const t = theme();
     if (!this.fixed) {
