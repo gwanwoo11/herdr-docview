@@ -72,7 +72,7 @@ export default class DocView extends View {
     const root = p.folder ? (isAbsolute(p.folder) ? p.folder : join(at.cwd, p.folder))
       : p.file && isAbsolute(p.file) ? parent(p.file) : at.cwd;
     if (checking()) return;
-    this.setRoot(on, root, cx);
+    this.initialRoot = { on, root };
     // Opened from the first render: tasks started there redraw this copy.
     if (p.file) this.pending = isAbsolute(p.file) ? p.file : join(root, p.file);
     cx.spawn(async (cx) => {
@@ -520,6 +520,11 @@ export default class DocView extends View {
   }
 
   render(cx) {
+    if (this.initialRoot) {
+      const { on, root } = this.initialRoot;
+      this.initialRoot = null;
+      this.setRoot(on, root, cx);
+    }
     trackTerminal(this.agent);
     if (!this.fixed) this.switchSpace(cx);
     if (this.pending) { const f = this.pending; this.pending = null; this.showFile(f, cx); }
