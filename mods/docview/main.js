@@ -1,0 +1,414 @@
+// docview: a files panel that shows documents as pages. It follows the focused
+// terminal's folder and machine, or stays on props.folder / props.file when
+// opened as a pane: pane.split {direction:"right", mod:"docview", props:{file:"report.hwp"}}.
+// A preview belongs to its file, not to the focus: moving focus while a file
+// loads changes the tree, never the preview.
+import { View, div, svg } from "gpui-kit";
+import { Editor, EditorState, ScrollHandle, TextView, h_flex, v_flex } from "gpui-base";
+import { checking, focused, nextCommand, notify, panes, props, settings, spaces, theme, watchFolder } from "herdr";
+import { RHWP_VERSION, installRhwp } from "./convert.js";
+import { baseName, extension, isAbsolute, join, listFolder, localCopy, openLocal, saveToDownloads, statFile } from "./files.js";
+import { loadPreview, pageOf, thumbsOf } from "./preview.js";
+import { placement, renderStrip } from "./strip.js";
+import { Viewer } from "./viewer.js";
+
+const MAX_ROWS = 3000;
+const LANG = { ts: "js", tsx: "js", mts: "js", cts: "js", jsx: "js", mjs: "js", cjs: "js", toml: "yaml", yml: "yaml", jsonc: "json", svelte: "html", vue: "html", htm: "html", md: "markdown" };
+let copies = 0;
+
+// Where the focused terminal is, or null while a mod pane (this one, say) has focus.
+function here() {
+  const f = focused();
+  const space = spaces().find((s) => s.active);
+  const pane = f?.pane ? panes().find((p) => p.pane === f.pane) : null;
+  if (pane && !pane.terminal) return null;
+  return { on: space?.machine ?? null, cwd: pane?.cwd || f?.cwd || space?.folder || null };
+}
+
+function ownProps() {
+  let p = props();
+  if (typeof p === "string") { try { p = JSON.parse(p); } catch { p = null; } }
+  return p && typeof p === "object" ? p : {};
+}
+
+function mb(n) {
+  return (Number(n) / 1e6).toFixed(1);
+}
+
+function bytes(n) {
+  if (!Number.isFinite(n)) return "";
+  if (n < 1000) return `${n} B`;
+  if (n < 1e6) return `${(n / 1e3).toFixed(n < 1e4 ? 1 : 0)} KB`;
+  if (n < 1e9) return `${(n / 1e6).toFixed(n < 1e7 ? 1 : 0)} MB`;
+  return `${(n / 1e9).toFixed(1)} GB`;
+}
+
+export default class DocView extends View {
+  init(_props, cx) {
+    const p = ownProps();
+    this.fixed = Boolean(p.file || p.folder);
+    this.viewer = new Viewer(copies++);
+    this.viewer.onFlip = (direction, cx) => this.turn(direction, cx);
+    this.strip = { box: null, key: null, thumbs: null, scroll: ScrollHandle.new(), go: (page, cx) => this.go(page, cx) };
+    this.focus = cx.focus_handle();
+    this.tree = new Map();
+    this.open = new Set();
+    this.preview = { state: "idle" };
+    this.file = null;
+    this.token = 0;
+    this.rootToken = 0;
+    const at = here() ?? { on: null, cwd: null };
+    const on = p.on !== undefined ? p.on : at.on;
+    const parent = (path) => path.replace(/[\\/][^\\/]*$/, "") || path;
+    const root = p.folder ? (isAbsolute(p.folder) ? p.folder : join(at.cwd, p.folder))
+      : p.file && isAbsolute(p.file) ? parent(p.file) : at.cwd;
+    if (checking()) return;
+    this.setRoot(on, root, cx);
+    // Opened from the first render: tasks started there redraw this copy.
+    if (p.file) this.pending = isAbsolute(p.file) ? p.file : join(root, p.file);
+    cx.spawn(async (cx) => {
+      for (;;) {
+        if ((await nextCommand()) === "focus") this.focus.focus();
+        cx.notify();
+      }
+    });
+  }
+
+  close() {
+    this.watching?.cancel();
+    this.code?.release();
+    this.strip.scroll.release();
+  }
+
+  // ---- the tree ----
+
+  setRoot(on, root, cx) {
+    if (this.on === on && this.root === root && this.tree.size) return;
+    this.on = on;
+    this.root = root;
+    this.rootToken++;
+    this.tree.clear();
+    this.open.clear();
+    this.watching?.cancel();
+    if (!root) return;
+    this.load(root, cx);
+    if (!on) this.watch(root, cx);
+  }
+
+  load(path, cx) {
+    const token = this.rootToken;
+    if (!this.tree.get(path)?.items) this.tree.set(path, { loading: true });
+    cx.spawn(async (cx) => {
+      let next;
+      try { next = { items: await listFolder(this.on, path) }; }
+      catch (error) { next = { error: error?.message || String(error) }; }
+      if (token !== this.rootToken) return;
+      this.tree.set(path, next);
+      cx.notify();
+    });
+  }
+
+  reload(cx) {
+    if (!this.root) return;
+    this.load(this.root, cx);
+    for (const path of this.open) this.load(path, cx);
+  }
+
+  watch(root, cx) {
+    const token = this.rootToken;
+    cx.spawn(async (cx) => {
+      while (token === this.rootToken) {
+        this.watching = watchFolder(root);
+        const changed = await this.watching;
+        if (token !== this.rootToken || !changed?.length) continue;
+        this.reload(cx);
+      }
+    });
+  }
+
+  toggle(path, cx) {
+    if (this.open.has(path)) this.open.delete(path);
+    else {
+      this.open.add(path);
+      this.load(path, cx);
+    }
+    cx.notify();
+  }
+
+  rows(path, depth, out, t) {
+    const node = this.tree.get(path);
+    if (!node || out.length >= MAX_ROWS) return out;
+    if (node.loading) out.push(div().pl(10 + depth * 16).py(4).text_size(12).text_color(t.dim).child("Loading…"));
+    if (node.error) out.push(div().pl(10 + depth * 16).py(4).text_size(12).text_color(t.dim).child(node.error));
+    for (const item of node.items ?? []) {
+      if (out.length >= MAX_ROWS) break;
+      const full = join(path, item.name);
+      const open = item.dir && this.open.has(full);
+      const current = !item.dir && this.file?.path === full;
+      out.push(h_flex().id(`row:${full}`).h(26).pl(6 + depth * 16).pr(8).gap(6).items_center().rounded(5).cursor_pointer()
+        .when(current, (el) => el.bg(t.selected))
+        .when(!current, (el) => el.hover((s) => s.bg(t.hover)))
+        .on_click((_e, cx) => (item.dir ? this.toggle(full, cx) : this.showFile(full, cx)))
+        .child(div().w(12).flex_none().text_color(t.dim).when(item.dir, (el) => el.child(svg(`mods/docview/${open ? "chevron-down" : "chevron-right"}.svg`).w(12).h(12))))
+        .child(svg(`mods/docview/${item.dir ? "folder" : "file"}.svg`).w(14).h(14).flex_none().text_color(item.dir ? t.muted : t.dim))
+        .child(div().flex_1().min_w(0).truncate().child(item.name)));
+      if (open) this.rows(full, depth + 1, out, t);
+    }
+    return out;
+  }
+
+  // ---- a file ----
+
+  showFile(path, cx) {
+    const source = { on: this.on, path };
+    this.file = source;
+    const token = ++this.token;
+    this.status = null;
+    this.code?.release();
+    this.code = null;
+    if (!this.pictured()) this.preview = { state: "loading" };
+    const alive = () => this.token === token;
+    cx.spawn(async (cx) => {
+      await loadPreview(source, { alive, update: (next) => this.apply(next, alive, cx) });
+    });
+    cx.notify();
+  }
+
+  pictured() {
+    return this.preview.state === "ready" && (this.preview.kind === "pages" || this.preview.kind === "image");
+  }
+
+  // Runs inside the loading task (update is awaited there): a task spawned from
+  // it would outlive it, and its cx.notify() would not redraw this copy.
+  async apply(next, alive, cx) {
+    if (!alive()) return;
+    if (next.state === "loading" && this.pictured()) {
+      this.status = next.total ? `${next.label} ${mb(next.got)} / ${mb(next.total)} MB` : next.label ? `${next.label}…` : null;
+      cx.notify();
+      return;
+    }
+    if (next.state === "ready" && (next.kind === "pages" || next.kind === "image")) {
+      try {
+        if (!(await this.viewer.show({ path: next.path, ext: next.kind === "pages" ? "png" : next.ext, width: next.width, height: next.height }, cx, alive))) return;
+        this.preview = next;
+        this.status = null;
+        cx.notify();
+        if (next.kind === "pages") await this.thumbs(next, cx);
+      } catch (error) {
+        if (alive()) this.preview = { state: "error", message: error?.message || "No preview" };
+        cx.notify();
+      }
+      return;
+    }
+    if (next.state === "ready" && next.kind === "text") {
+      this.code?.release();
+      const t = theme(), ext = extension(this.file.path);
+      this.code = EditorState.new({
+        language: LANG[ext] || ext || "txt", readonly: true, value: next.text, font_family: settings().font_family, font_size: 12,
+        syntax: { keyword: t.ansi5, string: t.ansi2, comment: t.dim, function: t.ansi4, type: t.ansi3, number: t.ansi1, constant: t.ansi6 },
+      });
+    }
+    this.preview = next;
+    this.status = null;
+    cx.notify();
+  }
+
+  back(cx) {
+    this.token++;
+    this.file = null;
+    this.preview = { state: "idle" };
+    this.status = null;
+    this.code?.release();
+    this.code = null;
+    cx.notify();
+  }
+
+  // ---- pages ----
+
+  async thumbs(preview, cx) {
+    if (!(preview.pages > 1) || this.strip.key === preview.key) return;
+    const key = (this.strip.key = preview.key);
+    this.strip.thumbs = null;
+    const list = await thumbsOf(preview).catch(() => null);
+    if (this.strip.key !== key) return;
+    this.strip.thumbs = list;
+    this.strip.scroll.scroll_to_item(Math.max(0, (this.preview.page ?? 1) - 1));
+    cx.notify();
+  }
+
+  turn(direction, cx) {
+    this.go((this.preview.page ?? 1) + direction, cx);
+  }
+
+  go(page, cx) {
+    const preview = this.preview;
+    if (preview.state !== "ready" || preview.kind !== "pages") return;
+    if (page < 1 || page > preview.pages || page === preview.page) return;
+    this.strip.scroll.scroll_to_item(page - 1);
+    const token = this.token, request = (this.request = (this.request ?? 0) + 1);
+    const alive = () => this.token === token && this.request === request;
+    cx.spawn(async (cx) => {
+      try {
+        const next = await pageOf(preview.pdf, preview.key, page, preview.pages);
+        if (!alive() || !(await this.viewer.show({ path: next.path, ext: "png", width: next.width, height: next.height }, cx, alive))) return;
+        this.preview = { ...preview, ...next };
+      } catch (error) {
+        if (alive()) notify({ title: "docview", body: error?.message || String(error), level: "error" });
+      }
+      cx.notify();
+    });
+  }
+
+  key(e, cx) {
+    if (e.modifiers?.platform || e.modifiers?.control || e.modifiers?.alt) return;
+    if (e.key === "escape" && this.file) {
+      cx.stop_propagation();
+      this.back(cx);
+      return;
+    }
+    const p = this.preview;
+    if (p.state !== "ready" || p.kind !== "pages") return;
+    const page = {
+      left: p.page - 1, up: p.page - 1, pageup: p.page - 1,
+      right: p.page + 1, down: p.page + 1, pagedown: p.page + 1, space: p.page + 1,
+      home: 1, end: p.pages,
+    }[e.key];
+    if (page == null) return;
+    cx.stop_propagation();
+    this.go(Math.max(1, Math.min(p.pages, page)), cx);
+  }
+
+  // ---- actions ----
+
+  act(action, cx) {
+    const file = this.file;
+    if (!file) return;
+    if (action === "copy") {
+      cx.write_to_clipboard(file.path);
+      notify({ title: "Copied", body: file.path });
+      return;
+    }
+    if (this.busy) return;
+    this.busy = action;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        if (action === "install-rhwp") {
+          this.preview = { state: "loading", label: "Installing rhwp" };
+          cx.notify();
+          await installRhwp();
+          if (this.file === file) this.pending = file.path; // opened by the next render, whose tasks redraw
+        } else {
+          const stat = await statFile(file.on, file.path);
+          if (!stat) throw new Error("This file is no longer there");
+          const local = await localCopy(file, stat, (got, total) => { this.status = `Fetching ${mb(got)} / ${mb(total)} MB`; cx.notify(); }, 0);
+          if (action === "open") await openLocal(local);
+          if (action === "download") notify({ title: "Downloaded", body: await saveToDownloads(local, baseName(file.path)) });
+        }
+      } catch (error) {
+        if (action === "install-rhwp" && this.file === file) this.preview = { state: "error", message: `Couldn't install rhwp: ${error?.message || error}`, action: "install-rhwp" };
+        notify({ title: "docview", body: error?.message || String(error), level: "error" });
+      } finally {
+        this.busy = null;
+        this.status = null;
+        cx.notify();
+      }
+    });
+  }
+
+  // ---- drawing ----
+
+  button(id, label, onClick, t, strong = false) {
+    return div().id(id).px(8).h(24).flex().items_center().rounded(5).text_size(12).cursor_pointer()
+      .when(strong, (el) => el.bg(t.accent).text_color(t.background))
+      .when(!strong, (el) => el.text_color(t.muted).hover((s) => s.bg(t.hover)))
+      .on_click((_e, cx) => onClick(cx))
+      .child(label);
+  }
+
+  body(t) {
+    const p = this.preview;
+    if (p.state === "idle") return div().flex_1();
+    if (p.state === "loading") {
+      const label = p.total ? `${p.label} ${mb(p.got)} / ${mb(p.total)} MB` : `${p.label ?? "Loading"}…`;
+      return div().flex_1().p(14).text_color(t.dim).child(label);
+    }
+    if (p.state === "error") {
+      return v_flex().flex_1().p(14).gap(10).items_start().text_color(t.dim)
+        .child(div().child(p.message))
+        .when(p.action === "install-rhwp", (el) => el
+          .child(this.button("docview-install", `Install rhwp ${RHWP_VERSION}`, (cx) => this.act("install-rhwp", cx), t, true))
+          .child(div().text_size(11).child("Downloads the release from GitHub, checks its SHA-256 and keeps it in Herdr's data folder.")))
+        .when(p.action !== "install-rhwp", (el) => el.child(this.button("docview-open-instead", "Open in default app", (cx) => this.act("open", cx), t)));
+    }
+    if (p.kind === "markdown") {
+      return v_flex().id("docview-markdown").flex_1().min_h(0).overflow_y_scrollbar().p(14)
+        .child(TextView.markdown("docview-md", p.text).selectable(true));
+    }
+    if (p.kind === "text") return this.code ? Editor.new(this.code).flex_1().min_h(0) : div().flex_1();
+    return this.picture(p, t);
+  }
+
+  picture(p, t) {
+    const paged = p.kind === "pages" && p.pages > 1;
+    const where = paged ? placement(this.strip.box, p) : null;
+    const stage = !paged ? this.viewer.render(true)
+      : (where === "below" ? v_flex() : h_flex().items_stretch()).id("docview-stage").flex_1().min_w(0).min_h(0)
+        .on_size_change((size, cx) => {
+          const zoom = settings().zoom || 1;
+          const box = { width: Math.round(size.width / zoom), height: Math.round(size.height / zoom) };
+          if (box.width < 2 || box.height < 2 || (this.strip.box?.width === box.width && this.strip.box?.height === box.height)) return;
+          this.strip.box = box;
+          cx.spawn(async (cx) => { cx.notify(); });
+        })
+        .when(where === "beside", (el) => el.child(renderStrip(p, this.strip, where)))
+        .child(this.viewer.render(true))
+        .when(where === "below", (el) => el.child(renderStrip(p, this.strip, where)));
+    const scale = this.viewer.scale();
+    const step = (id, label, enabled, page) => div().id(id).w(26).h(22).flex().items_center().justify_center().rounded(4).text_size(14)
+      .text_color(enabled ? t.foreground : t.dim).opacity(enabled ? 1 : 0.4)
+      .when(enabled, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.go(page, cx)))
+      .child(label);
+    return v_flex().flex_1().min_h(0)
+      .child(stage)
+      .child(h_flex().h(32).flex_none().px(10).gap(8).items_center().border_t(1).border_color(t.border).text_size(12)
+        .when(p.kind === "pages", (el) => el
+          .child(step("docview-prev", "‹", p.page > 1, p.page - 1))
+          .child(div().text_color(t.muted).child(`${p.page} / ${p.pages}`))
+          .child(step("docview-next", "›", p.page < p.pages, p.page + 1)))
+        .child(div().id("docview-zoom").px(6).h(22).flex().items_center().rounded(4).text_color(t.muted).cursor_pointer()
+          .hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.viewer.toggleFit(null, cx))
+          .child(scale ? `${Math.round(scale * 100)}%` : ""))
+        .when(Boolean(this.status), (el) => el.child(div().min_w(0).truncate().text_color(t.dim).child(this.status)))
+        .child(div().flex_1())
+        .child(div().flex_none().text_size(11).text_color(t.dim).child([bytes(p.size), p.kind === "image" ? `${p.width} × ${p.height}` : ""].filter(Boolean).join("   "))));
+  }
+
+  render(cx) {
+    if (this.pending) { const f = this.pending; this.pending = null; this.showFile(f, cx); }
+    const t = theme();
+    if (!this.fixed) {
+      const at = here();
+      if (at && (at.on !== this.on || at.cwd !== this.root)) this.setRoot(at.on, at.cwd, cx);
+    }
+    const name = this.file ? baseName(this.file.path) : this.root ? baseName(this.root) : "";
+    const showing = Boolean(this.file);
+    return v_flex().id("docview").track_focus(this.focus).size_full().min_h(0).rounded(10).overflow_hidden()
+      .bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(13)
+      .on_mouse_down("left", () => { if (this.preview.kind !== "text") this.focus.focus(); })
+      .on_key_down((e, cx) => this.key(e, cx))
+      .child(h_flex().h(42).flex_none().px(12).gap(6).items_center().border_b(1).border_color(t.border)
+        .when(showing, (el) => el.child(div().id("docview-back").w(22).h(22).flex().items_center().justify_center().rounded(5)
+          .cursor_pointer().text_color(t.muted).hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.back(cx)).child("←")))
+        .child(div().flex_1().min_w(0).truncate().font_semibold().child(name || "No folder"))
+        .when(showing, (el) => el
+          .child(this.button("docview-open", this.busy === "open" ? "Opening…" : "Open", (cx) => this.act("open", cx), t))
+          .child(this.button("docview-copy", "Copy path", (cx) => this.act("copy", cx), t))
+          .when(Boolean(this.file?.on), (el) => el.child(this.button("docview-download", this.busy === "download" ? "Saving…" : "Download", (cx) => this.act("download", cx), t))))
+        .when(!showing && Boolean(this.root), (el) => el.child(this.button("docview-refresh", "↻", (cx) => this.reload(cx), t))))
+      .when(showing, (el) => el.child(this.body(t)))
+      .when(!showing, (el) => el.child(v_flex().id("docview-tree").flex_1().min_h(0).overflow_y_scrollbar().p(6)
+        .children(this.root ? this.rows(this.root, 0, [], t) : [div().p(8).text_color(t.dim).child("Focus a terminal to browse its folder")])))
+      .when(!this.pictured() || !showing, (el) => el.child(this.viewer.render(false)));
+  }
+}
