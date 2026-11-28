@@ -183,13 +183,18 @@ export class Viewer {
   render(visible, thumbnail = null, turning = false) {
     const back = this.front === "a" ? "b" : "a";
     const showThumbnail = visible && thumbnail?.rel && this.box;
-    const layers = [this.layer(back, false), this.layer(this.front, visible && !showThumbnail)].filter(Boolean);
+    const layers = [this.layer(back, false), this.layer(this.front, visible && !(turning && showThumbnail))].filter(Boolean);
     if (!visible) return div().absolute().left(0).top(0).w(1).h(1).overflow_hidden().children(layers);
     if (showThumbnail) {
-      const scale = Math.min(this.box.width / thumbnail.width, this.box.height / thumbnail.height);
-      const width = thumbnail.width * scale, height = thumbnail.height * scale;
-      layers.push(image(thumbnail.rel).absolute().w(width).h(height)
-        .left((this.box.width - width) / 2).top((this.box.height - height) / 2));
+      // Leave the thumbnail behind its full-size image while Herdr decodes
+      // the rewritten slot. Both images must also line up when zoomed.
+      const layer = this.shown();
+      const placement = turning ? null : this.place(layer);
+      const fit = Math.min(this.box.width / thumbnail.width, this.box.height / thumbnail.height);
+      const width = placement ? layer.width * placement.s : thumbnail.width * fit;
+      const height = placement ? layer.height * placement.s : thumbnail.height * fit;
+      layers.unshift(image(thumbnail.rel).absolute().w(width).h(height)
+        .left(placement?.x ?? (this.box.width - width) / 2).top(placement?.y ?? (this.box.height - height) / 2));
     }
     return div().id("docview-picture").flex_1().min_w(0).min_h(0).relative().overflow_hidden()
       .on_size_change((size, cx) => {

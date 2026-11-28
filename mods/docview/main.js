@@ -522,7 +522,7 @@ export default class DocView extends View {
     const paged = p.kind === "pages" && p.pages > 1;
     const target = paged ? this.targetPage() : p.page;
     const pending = target !== p.page;
-    const thumb = pending && this.strip.key === p.key ? this.strip.thumbs?.[target - 1] : null;
+    const thumb = paged && this.strip.key === p.key ? this.strip.thumbs?.[target - 1] : null;
     const selected = pending ? { ...p, page: target } : p;
     const where = paged ? placement(this.strip.box, p) : null;
     const stage = !paged ? this.viewer.render(true)
