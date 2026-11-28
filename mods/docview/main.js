@@ -158,7 +158,10 @@ export default class DocView extends View {
       out.push(h_flex().id(`row:${full}`).h(26).pl(6 + depth * 16).pr(8).gap(6).items_center().rounded(5).cursor_pointer()
         .when(current, (el) => el.bg(t.selected))
         .when(!current, (el) => el.hover((s) => s.bg(t.hover)))
-        .on_click((_e, cx) => (item.dir ? this.toggle(full, cx) : this.showFile(full, cx)))
+        .on_click((_e, cx) => {
+          if (item.dir) this.toggle(full, cx);
+          else { this.showFile(full, cx); cx.notify(); }
+        })
         .child(div().w(12).flex_none().text_color(t.dim).when(item.dir, (el) => el.child(svg(`mods/docview/${open ? "chevron-down" : "chevron-right"}.svg`).w(12).h(12))))
         .child(svg(`mods/docview/${item.dir ? "folder" : "file"}.svg`).w(14).h(14).flex_none().text_color(item.dir ? t.muted : t.dim))
         .child(div().flex_1().min_w(0).truncate().child(item.name)));
@@ -181,7 +184,6 @@ export default class DocView extends View {
     if (!this.pictured()) this.preview = { state: "loading" };
     const alive = () => this.token === token;
     cx.spawn(async (cx) => {
-      cx.notify();
       await loadPreview(source, { alive, update: (next) => this.apply(next, alive, cx) });
     });
   }
@@ -388,6 +390,7 @@ export default class DocView extends View {
     }
     if (action === "retry") {
       this.showFile(file.path, cx);
+      cx.notify();
       return;
     }
     if (action === "table") {
