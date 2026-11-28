@@ -10,7 +10,8 @@ import { copyLocal } from "./files.js";
 
 const SWAP_MS = 300;
 const MAX_ZOOM = 32;
-const FLIP_DISTANCE = 60;
+const SWIPE_PIXELS = 20;
+const WHEEL_LINES_PER_NOTCH = 3;
 const GESTURE_GAP_MS = 250;
 
 export class Viewer {
@@ -86,39 +87,63 @@ export class Viewer {
     this.zoomTo(Math.abs(p.s - fit) < 1e-3 ? 1 : fit, at, cx);
   }
 
-  wheel(e, cx) {
+  wheel(e, cx, turning = false) {
     const layer = this.shown(), p = this.place(layer);
     if (!p) return;
+    if (!e.delta_lines && e.touch_phase === "started") this.edgeGesture = null;
     if (e.modifiers?.platform || e.modifiers?.control) {
-      this.zoomTo(p.s * Math.exp(e.delta.y * 0.01), e.local_position ?? null, cx);
+      this.edgeGesture = null;
+      if (!turning) this.zoomTo(p.s * Math.exp(e.delta.y * 0.01), e.local_position ?? null, cx);
       return;
     }
-    const next = this.clamp({ s: p.s, x: p.x + e.delta.x, y: p.y + e.delta.y }, layer);
-    if (Math.abs(next.x - p.x) < 0.5 && Math.abs(next.y - p.y) < 0.5) {
-      this.flip(e, cx);
+    const axis = Math.abs(e.delta.y) >= Math.abs(e.delta.x) ? "y" : "x";
+    if (turning) {
+      this.flip(e, axis, e.delta[axis], cx);
       return;
     }
-    this.flipped = 0;
-    this.view = next;
-    cx.notify();
+    const desired = { s: p.s, x: p.x + e.delta.x, y: p.y + e.delta.y };
+    const next = this.clamp(desired, layer);
+    let distance = e.delta[axis];
+    if (next.x !== p.x || next.y !== p.y) {
+      this.edgeGesture = null;
+      this.view = next;
+      cx.notify();
+      // Let a wheel notch finish panning. A swipe can continue past the edge
+      // in the same event, using just the unconsumed part of its movement.
+      if (e.delta_lines || next[axis] === p[axis]) return;
+      distance = desired[axis] - next[axis];
+    }
+    if (distance) this.flip(e, axis, distance, cx);
   }
 
-  // Scrolling at an edge turns the page: one turn per gesture, so momentum
-  // events after a turn wait for a new touch or a pause.
-  flip(e, cx) {
+  // Whole-line wheel ticks are discrete. Pixel swipes keep sending momentum
+  // after the turn, so require a new swipe or a deliberate reversal to turn again.
+  flip(e, axis, distance, cx) {
     if (!this.onFlip) return;
+    const wheel = Boolean(e.delta_lines);
+    const threshold = wheel ? WHEEL_LINES_PER_NOTCH : SWIPE_PIXELS;
+    if (wheel) {
+      const lines = e.delta_lines[axis];
+      distance = Math.abs(lines) >= 1 ? Math.sign(lines) * threshold : lines;
+    }
+    if (!distance) return;
     const now = Date.now();
-    if (e.touch_phase === "started" || now - (this.lastWheel ?? 0) > GESTURE_GAP_MS) this.armed = true;
-    this.lastWheel = now;
-    if (!this.armed) return;
-    const d = Math.abs(e.delta.y) >= Math.abs(e.delta.x) ? e.delta.y : e.delta.x;
-    if (Math.sign(d) !== Math.sign(this.flipped ?? 0)) this.flipped = 0;
-    this.flipped = (this.flipped ?? 0) + d;
-    if (Math.abs(this.flipped) < FLIP_DISTANCE) return;
-    const direction = this.flipped < 0 ? 1 : -1;
-    this.flipped = 0;
-    this.armed = false;
-    this.onFlip(direction, cx);
+    let edge = this.edgeGesture;
+    if (!edge || edge.wheel !== wheel || now - edge.at > GESTURE_GAP_MS) {
+      edge = this.edgeGesture = { wheel, travel: 0, turned: 0 };
+    }
+    edge.at = now;
+    const direction = Math.sign(distance);
+    if (edge.travel * direction < 0) edge.travel = 0;
+    if (edge.turned === direction) return;
+    edge.travel += distance;
+    if (Math.abs(edge.travel) < threshold) return;
+    edge.travel -= direction * threshold;
+    if (!wheel) {
+      edge.turned = direction;
+      edge.travel = 0;
+    }
+    this.onFlip(-direction, cx);
   }
 
   pinch(e, cx) {
@@ -155,10 +180,17 @@ export class Viewer {
 
   // Both files stay drawn so a rewrite reloads at once; visible = false keeps
   // them as 1 px transparent squares while something else is shown.
-  render(visible) {
+  render(visible, thumbnail = null, turning = false) {
     const back = this.front === "a" ? "b" : "a";
-    const layers = [this.layer(back, false), this.layer(this.front, visible)].filter(Boolean);
+    const showThumbnail = visible && thumbnail?.rel && this.box;
+    const layers = [this.layer(back, false), this.layer(this.front, visible && !showThumbnail)].filter(Boolean);
     if (!visible) return div().absolute().left(0).top(0).w(1).h(1).overflow_hidden().children(layers);
+    if (showThumbnail) {
+      const scale = Math.min(this.box.width / thumbnail.width, this.box.height / thumbnail.height);
+      const width = thumbnail.width * scale, height = thumbnail.height * scale;
+      layers.push(image(thumbnail.rel).absolute().w(width).h(height)
+        .left((this.box.width - width) / 2).top((this.box.height - height) / 2));
+    }
     return div().id("docview-picture").flex_1().min_w(0).min_h(0).relative().overflow_hidden()
       .on_size_change((size, cx) => {
         const width = Math.round(size.width), height = Math.round(size.height);
@@ -166,11 +198,11 @@ export class Viewer {
         this.box = { width, height };
         cx.spawn(async (cx) => { cx.notify(); });
       })
-      .on_scroll_wheel((e, cx) => this.wheel(e, cx))
-      .on_pinch((e, cx) => this.pinch(e, cx))
-      .on_mouse_down("left", (e, cx) => this.press(e, cx))
+      .on_scroll_wheel((e, cx) => this.wheel(e, cx, turning))
+      .on_pinch((e, cx) => { if (!turning) this.pinch(e, cx); })
+      .on_mouse_down("left", (e, cx) => { if (!turning) this.press(e, cx); })
       .on_mouse_up("left", () => { this.drag = null; })
-      .on_mouse_move((e, cx) => this.move(e, cx))
+      .on_mouse_move((e, cx) => { if (!turning) this.move(e, cx); })
       .on_hover((over) => { if (!over) this.drag = null; })
       .children(layers);
   }

@@ -181,9 +181,9 @@ export default class DocView extends View {
     if (!this.pictured()) this.preview = { state: "loading" };
     const alive = () => this.token === token;
     cx.spawn(async (cx) => {
+      cx.notify();
       await loadPreview(source, { alive, update: (next) => this.apply(next, alive, cx) });
     });
-    cx.notify();
   }
 
   pictured() {
@@ -205,10 +205,12 @@ export default class DocView extends View {
         this.preview = next;
         this.status = null;
         cx.notify();
-        if (next.kind === "pages") await this.thumbs(next, cx);
         const page = this.restore?.page;
         this.restore = null;
-        if (next.kind === "pages" && page > 1 && page <= next.pages) await this.showPage(page, cx, alive);
+        if (next.kind === "pages") {
+          if (page > 1 && page <= next.pages) await this.drawRequestedPages(this.selectPage(page), cx);
+          if (alive()) await this.thumbs(next, cx);
+        }
       } catch (error) {
         if (alive()) this.preview = { state: "error", message: error?.message || "No preview" };
         cx.notify();
@@ -254,28 +256,61 @@ export default class DocView extends View {
     const list = await thumbsOf(preview).catch(() => null);
     if (this.strip.key !== key) return;
     this.strip.thumbs = list;
-    this.strip.scroll.scroll_to_item(Math.max(0, (this.preview.page ?? 1) - 1));
+    this.strip.scroll.scroll_to_item(Math.max(0, (this.targetPage() ?? 1) - 1));
     cx.notify();
   }
 
+  currentNavigation() {
+    const nav = this.navigation;
+    return nav && nav.token === this.token && nav.key === this.preview.key && this.preview.kind === "pages" ? nav : null;
+  }
+
+  targetPage() {
+    return this.currentNavigation()?.page ?? this.preview.page;
+  }
+
+  selectPage(page) {
+    const nav = this.currentNavigation() ?? { token: this.token, key: this.preview.key };
+    nav.page = page;
+    this.navigation = nav;
+    this.strip.scroll.scroll_to_item(page - 1);
+    return nav;
+  }
+
   turn(direction, cx) {
-    this.go((this.preview.page ?? 1) + direction, cx);
+    this.go((this.targetPage() ?? 1) + direction, cx);
   }
 
   go(page, cx) {
     const preview = this.preview;
     if (preview.state !== "ready" || preview.kind !== "pages") return;
-    if (page < 1 || page > preview.pages || page === preview.page) return;
-    this.strip.scroll.scroll_to_item(page - 1);
-    const token = this.token, request = (this.request = (this.request ?? 0) + 1);
-    const alive = () => this.token === token && this.request === request;
-    cx.spawn(async (cx) => { await this.showPage(page, cx, alive); });
+    if (page < 1 || page > preview.pages || page === this.targetPage()) return;
+    const running = this.currentNavigation();
+    const nav = this.selectPage(page);
+    if (!running) cx.spawn(async (cx) => { await this.drawRequestedPages(nav, cx); });
+    cx.notify();
+  }
+
+  // Each viewer writes to one hidden image slot. Finish or discard its current
+  // write before starting the most recently requested page.
+  async drawRequestedPages(nav, cx) {
+    try {
+      while (this.currentNavigation() === nav && this.preview.page !== nav.page) {
+        const page = nav.page;
+        await this.showPage(page, cx, () => this.currentNavigation() === nav && nav.page === page);
+        if (nav.page === page) break; // also stop on a rendering error
+      }
+    } finally {
+      if (this.navigation === nav) {
+        this.navigation = null;
+        cx.notify();
+      }
+    }
   }
 
   // Inside a task that redraws this copy: draw page n of the shown document.
   async showPage(page, cx, alive) {
     const preview = this.preview;
-    this.strip.scroll.scroll_to_item(page - 1);
     try {
       const next = await pageOf(preview.pdf, preview.key, page, preview.pages);
       if (!alive() || !(await this.viewer.show({ path: next.path, ext: "png", width: next.width, height: next.height }, cx, alive))) return;
@@ -292,7 +327,7 @@ export default class DocView extends View {
     if (id === this.spaceId) return;
     if (this.spaceId !== undefined) {
       const p = this.preview;
-      this.saved.set(this.spaceId, this.file ? { source: this.file, page: p.page, sheet: p.sheet } : null);
+      this.saved.set(this.spaceId, this.file ? { source: this.file, page: this.targetPage(), sheet: p.sheet } : null);
     }
     this.spaceId = id;
     const saved = this.saved.get(id);
@@ -326,9 +361,10 @@ export default class DocView extends View {
       return;
     }
     if (p.state !== "ready" || p.kind !== "pages") return;
+    const target = this.targetPage();
     const page = {
-      left: p.page - 1, up: p.page - 1, pageup: p.page - 1,
-      right: p.page + 1, down: p.page + 1, pagedown: p.page + 1, space: p.page + 1,
+      left: target - 1, up: target - 1, pageup: target - 1,
+      right: target + 1, down: target + 1, pagedown: target + 1, space: target + 1,
       home: 1, end: p.pages,
     }[e.key];
     if (page == null) return;
@@ -355,7 +391,7 @@ export default class DocView extends View {
       return;
     }
     if (action === "table") {
-      if (this.table) { this.preview = this.table; this.table = null; cx.notify(); }
+      if (this.table) { this.navigation = null; this.preview = this.table; this.table = null; cx.notify(); }
       return;
     }
     if (this.busy) return;
@@ -484,6 +520,10 @@ export default class DocView extends View {
 
   picture(p, t) {
     const paged = p.kind === "pages" && p.pages > 1;
+    const target = paged ? this.targetPage() : p.page;
+    const pending = target !== p.page;
+    const thumb = pending && this.strip.key === p.key ? this.strip.thumbs?.[target - 1] : null;
+    const selected = pending ? { ...p, page: target } : p;
     const where = paged ? placement(this.strip.box, p) : null;
     const stage = !paged ? this.viewer.render(true)
       : (where === "below" ? v_flex() : h_flex().items_stretch()).id("docview-stage").flex_1().min_w(0).min_h(0)
@@ -494,9 +534,9 @@ export default class DocView extends View {
           this.strip.box = box;
           cx.spawn(async (cx) => { cx.notify(); });
         })
-        .when(where === "beside", (el) => el.child(renderStrip(p, this.strip, where)))
-        .child(this.viewer.render(true))
-        .when(where === "below", (el) => el.child(renderStrip(p, this.strip, where)));
+        .when(where === "beside", (el) => el.child(renderStrip(selected, this.strip, where)))
+        .child(this.viewer.render(true, thumb, pending))
+        .when(where === "below", (el) => el.child(renderStrip(selected, this.strip, where)));
     const scale = this.viewer.scale();
     const step = (id, label, enabled, page) => div().id(id).w(26).h(22).flex().items_center().justify_center().rounded(4).text_size(14)
       .text_color(enabled ? t.foreground : t.dim).opacity(enabled ? 1 : 0.4)
@@ -506,17 +546,18 @@ export default class DocView extends View {
       .child(stage)
       .child(h_flex().h(32).flex_none().px(10).gap(8).items_center().border_t(1).border_color(t.border).text_size(12)
         .when(p.kind === "pages", (el) => el
-          .child(step("docview-prev", "‹", p.page > 1, p.page - 1))
-          .child(div().text_color(t.muted).child(`${p.page} / ${p.pages}`))
-          .child(step("docview-next", "›", p.page < p.pages, p.page + 1)))
-        .child(div().id("docview-zoom").px(6).h(22).flex().items_center().rounded(4).text_color(t.muted).cursor_pointer()
+          .child(step("docview-prev", "‹", target > 1, target - 1))
+          .child(div().text_color(t.muted).child(`${thumb?.rel ? target : p.page} / ${p.pages}`))
+          .child(step("docview-next", "›", target < p.pages, target + 1)))
+        .when(pending && !thumb?.rel, (el) => el.child(div().text_color(t.dim).child(`Loading page ${target}…`)))
+        .when(!pending, (el) => el.child(div().id("docview-zoom").px(6).h(22).flex().items_center().rounded(4).text_color(t.muted).cursor_pointer()
           .hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.viewer.toggleFit(null, cx))
-          .child(scale ? `${Math.round(scale * 100)}%` : ""))
+          .child(scale ? `${Math.round(scale * 100)}%` : "")))
         .when(Boolean(this.status), (el) => el.child(div().min_w(0).truncate().text_color(t.dim).child(this.status)))
         .child(div().flex_1())
         .child(div().flex_none().text_size(11).text_color(t.dim).child([bytes(p.size), p.kind === "image" ? `${p.width} × ${p.height}` : ""].filter(Boolean).join("   ")))
         .when(Boolean(this.table), (el) => el.child(this.button("docview-table", "Table", (cx) => this.act("table", cx), t)))
-        .when(p.kind === "pages", (el) => el.child(this.agentButton(t))));
+        .when(p.kind === "pages" && !pending, (el) => el.child(this.agentButton(t))));
   }
 
   render(cx) {
