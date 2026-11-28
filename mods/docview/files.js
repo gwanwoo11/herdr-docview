@@ -3,12 +3,29 @@
 // Remote bytes travel as base64 text (herdr-core's exec output is a UTF-8
 // string, cut at 8 MiB), one chunk per call, and are decoded on this computer.
 import { createHash } from "crypto";
-import { mkdir, writeFile } from "fs/promises";
+import { mkdir } from "fs/promises";
 import { appHome, home } from "herdr";
-import { localOS, osOf, run, why } from "./sys.js";
+import { localOS, osOf, psArgs, run, why } from "./sys.js";
 
 export const PREVIEW_LIMIT = 300 * 1000 * 1000;
-const CHUNK = 5000000; // base64 of 5 MB is 6.7 MB, under exec's 8 MiB
+// Remote bytes come through `hc exec` run on this computer, its output going
+// straight into a file: Herdr's own exec({on}) stalls on large remote output.
+// Chunks are 4 MiB (5.6 MB of base64, under hc exec's 8 MB), whole 64 KiB
+// blocks so dd can seek to them.
+const BLOCK = 65536;
+const CHUNK = 64 * BLOCK;
+
+const READ_UNIX = 'dd if="$1" bs=65536 skip="$2" count="$3" 2>/dev/null | base64';
+const READ_WIN = "param($p, $offset, $length) $f = [IO.File]::Open($p, 'Open', 'Read', 'ReadWrite'); try { [void]$f.Seek([long]$offset, 0); $b = New-Object byte[] ([int]$length); $t = 0; while ($t -lt $b.Length) { $k = $f.Read($b, $t, $b.Length - $t); if ($k -le 0) { break }; $t += $k }; [Console]::Out.Write([Convert]::ToBase64String($b, 0, $t)) } finally { $f.Close() }";
+
+// Run `hc exec --on machine argv...` here with stdout into a file.
+function hcToFile(machine, argv, out) {
+  return run(null, {
+    unix: 'out="$1"; machine="$2"; shift 2; hc exec --on "$machine" "$@" > "$out"',
+    // Start-Process joins arguments with spaces, so each one is quoted the Windows way.
+    win: "param($out, $machine) $q = { param($s) '\"' + (($s -replace '(\\\\*)\"', '$1$1\\\"') -replace '(\\\\+)$', '$1$1') + '\"' }; $list = @('exec', '--on', $machine) + $args | ForEach-Object { & $q $_ }; $p = Start-Process -FilePath hc -ArgumentList $list -NoNewWindow -Wait -PassThru -RedirectStandardOutput $out; exit $p.ExitCode",
+  }, [out, machine, ...argv], { timeout: 120000 });
+}
 const MAX_ENTRIES = 1000;
 
 export function dataDir(name) {
@@ -104,15 +121,14 @@ export async function localCopy(source, stat, onProgress, limit = PREVIEW_LIMIT)
       await removeLocal(parts);
       await mkdir(parts, { recursive: true });
       const remoteOS = await osOf(source.on);
-      const count = Math.ceil(stat.size / CHUNK);
-      for (let i = 0; i < count; i++) {
-        const r = await run(source.on, {
-          unix: 'dd if="$1" bs="$2" skip="$3" count=1 2>/dev/null | base64',
-          win: "param($p, $n, $i) $f = [IO.File]::Open($p, 'Open', 'Read', 'ReadWrite'); try { [void]$f.Seek([long]$n * [long]$i, 0); $b = New-Object byte[] ([int]$n); $t = 0; while ($t -lt $b.Length) { $k = $f.Read($b, $t, $b.Length - $t); if ($k -le 0) { break }; $t += $k }; [Console]::Out.Write([Convert]::ToBase64String($b, 0, $t)) } finally { $f.Close() }",
-        }, [source.path, CHUNK, i], { timeout: 180000 });
-        if (r.code !== 0 || !r.stdout) throw new Error(why(r, remoteOS === "windows" ? "Could not read the file" : "Could not read the file (needs sh, dd and base64 there)"));
-        await writeFile(`${parts}/${i}`, r.stdout);
-        onProgress?.(Math.min(stat.size, (i + 1) * CHUNK), stat.size);
+      for (let offset = 0, index = 0; offset < stat.size; offset += CHUNK, index++) {
+        const argv = remoteOS === "windows"
+          ? ["powershell", ...psArgs(READ_WIN, [source.path, offset, CHUNK].map(String))]
+          : ["sh", "-c", READ_UNIX, "docview", source.path, String(offset / BLOCK), String(CHUNK / BLOCK)];
+        const r = await hcToFile(source.on, argv, `${parts}/${index}`);
+        const part = await statFile(null, `${parts}/${index}`);
+        if (r.code !== 0 || !(part?.size > 0)) throw new Error(why(r, `Could not read the file${remoteOS === "windows" ? "" : " (needs sh, dd and base64 there)"}`));
+        onProgress?.(Math.min(stat.size, offset + CHUNK), stat.size);
       }
       const r = await run(null, {
         unix: 'out="$1"; dir="$2"; : > "$out.tmp" || exit 1; i=0; while [ -f "$dir/$i" ]; do base64 --decode < "$dir/$i" >> "$out.tmp" || base64 -d < "$dir/$i" >> "$out.tmp" || exit 1; i=$((i+1)); done; mv -f "$out.tmp" "$out" && rm -rf "$dir"',

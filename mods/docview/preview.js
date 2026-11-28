@@ -2,17 +2,21 @@
 //   { state: "loading", label?, got?, total? }
 //   { state: "ready", kind: "pages", pdf, key, page, pages, path, width, height, size }
 //   { state: "ready", kind: "image", path, ext, width, height, size }
+//   { state: "ready", kind: "sheet", sheets, sheet, source, local, key, ext, size }
 //   { state: "ready", kind: "markdown" | "text", text }
-//   { state: "error", message, action?: "install-rhwp" }
+//   { state: "error", message, action?: "get-rhwp" }
 import { readFile } from "fs/promises";
 import { appHome, readTextFile } from "herdr";
-import { HANCOM, OFFICE, hancomToPdf, officeToPdf } from "./convert.js";
-import { dataDir, extension, keyOf, localCopy, removeLocal, statFile } from "./files.js";
+import { HANCOM, OFFICE, hancomToPdf, officeToPdf, sheetToHtml } from "./convert.js";
+import { baseName, copyLocal, dataDir, extension, keyOf, localCopy, removeLocal, statFile } from "./files.js";
 import { pictureSize, renderPage, renderThumbs, sizeFromBytes } from "./render.js";
 import { run } from "./sys.js";
+import { sheetFromDelimited, sheetsFromHtml } from "./sheet.js";
 
 const IMAGES = new Set(["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "ico"]);
 const MARKDOWN = new Set(["md", "markdown", "mdx"]);
+export const SHEETS = new Set(["xls", "xlsx", "xlsm", "xlsb", "ods", "csv", "tsv"]);
+const SHEET_LIMIT = 60 * 1000 * 1000; // HTML or CSV bigger than this is shown as pages
 const TEXT_LIMIT = 1024 * 1024;       // readTextFile reads 1 MiB at most
 const IMAGE_LIMIT = 16 * 1024 * 1024; // image() draws nothing past 16 MiB
 const IMAGE_SIDE = 16384;             // or past 16384 px a side
@@ -22,6 +26,7 @@ const THUMB_SIDE = 200, THUMB_PAGES = 500, THUMB_DOCS = 40;
 export function kindOf(path) {
   const ext = extension(path);
   if (ext === "pdf") return "pdf";
+  if (SHEETS.has(ext)) return "sheet";
   if (OFFICE.has(ext)) return "office";
   if (HANCOM.has(ext)) return "hancom";
   if (IMAGES.has(ext)) return "image";
@@ -30,7 +35,7 @@ export function kindOf(path) {
 }
 
 function failure(error) {
-  return { state: "error", message: error?.message || String(error), action: error?.code === "need-rhwp" ? "install-rhwp" : undefined };
+  return { state: "error", message: error?.message || String(error), action: error?.code === "need-rhwp" ? "get-rhwp" : undefined };
 }
 
 // Page n of a PDF on this computer, cached by the document's key.
@@ -78,6 +83,26 @@ export async function loadPreview(source, { alive, update }) {
       return await update({ state: "ready", kind: "image", path: local, ext, size: stat.size, ...size });
     }
 
+    if (kind === "sheet") {
+      let sheets;
+      if (ext === "csv" || ext === "tsv") {
+        if (stat.size > SHEET_LIMIT) return await update({ state: "error", message: "Too large to show as a table" });
+        update({ state: "loading", label: "Reading" });
+        const copy = `${dataDir("cache")}/${key}.${ext}`;
+        if (local !== copy) await copyLocal(local, copy);
+        sheets = [sheetFromDelimited(await readFile(copy, "utf8"), baseName(source.path), ext === "tsv" ? "\t" : ",")];
+      } else {
+        update({ state: "loading", label: "Converting with LibreOffice" });
+        const html = await sheetToHtml(local, ext, key);
+        const st = await statFile(null, html);
+        if (st?.size > SHEET_LIMIT) return await update(await pagesOf(local, ext, key, stat, "office"));
+        sheets = sheetsFromHtml(await readFile(html, "utf8"));
+      }
+      if (!alive()) return;
+      if (!sheets.length) return await update({ state: "error", message: "No sheets in this file" });
+      return await update({ state: "ready", kind: "sheet", sheets, sheet: 0, source, local, key, ext, size: stat.size });
+    }
+
     let pdf = local;
     if (kind === "office") {
       update({ state: "loading", label: "Converting with LibreOffice" });
@@ -94,6 +119,13 @@ export async function loadPreview(source, { alive, update }) {
   } catch (error) {
     if (alive()) await update(failure(error));
   }
+}
+
+// A spreadsheet's pages (one per sheet), for the Pages view.
+export async function pagesOf(local, ext, key, stat) {
+  const pdf = await officeToPdf(local, ext, key);
+  const page = await pageOf(pdf, key, 1);
+  return { state: "ready", kind: "pages", size: stat.size, ...page };
 }
 
 const thumbJobs = new Map();

@@ -46,7 +46,7 @@ export function psQuote(text) {
   return "'" + String(text).replace(/['\u2018\u2019\u201a\u201b]/g, "$&$&") + "'";
 }
 
-function psArgs(script, args) {
+export function psArgs(script, args) {
   const body = "$ProgressPreference = 'SilentlyContinue'; $ErrorActionPreference = 'Stop'; "
     + "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); "
     + `& { ${script} } ${args.map(psQuote).join(" ")}`;

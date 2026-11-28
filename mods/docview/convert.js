@@ -80,7 +80,16 @@ function fileUrl(path) {
 }
 
 export function officeToPdf(input, ext, key) {
-  const out = `${dataDir("cache")}/${key}.office.pdf`;
+  return officeTo(input, ext, key, "pdf");
+}
+
+// Spreadsheets as HTML: every sheet in order, with names, shown values, alignment and formulas.
+export function sheetToHtml(input, ext, key) {
+  return officeTo(input, ext, key, "html");
+}
+
+function officeTo(input, ext, key, target) {
+  const out = `${dataDir("cache")}/${key}.office.${target}`;
   return once(out, async () => {
     const soffice = await findSoffice();
     if (!soffice) {
@@ -99,17 +108,17 @@ export function officeToPdf(input, ext, key) {
     await removeLocal(work);
     await mkdir(work, { recursive: true });
     try {
-      const filter = SHEETS.has(ext) ? 'pdf:calc_pdf_Export:{"SinglePageSheets":{"type":"boolean","value":"true"}}' : "pdf";
+      const filter = target === "html" ? "html" : SHEETS.has(ext) ? 'pdf:calc_pdf_Export:{"SinglePageSheets":{"type":"boolean","value":"true"}}' : "pdf";
       const r = await run(null, {
-        unix: 'cp -f "$1" "$6/document.$2" || exit 1; [ -n "$5" ] && export FONTCONFIG_FILE="$5"; "$3" -env:UserInstallation="$4" --headless --norestore --nologo --convert-to "$7" --outdir "$6" "$6/document.$2" >/dev/null 2>&1; [ -s "$6/document.pdf" ] || { echo "LibreOffice could not convert this file" >&2; exit 1; }',
-        win: "param($src, $ext, $soffice, $profileUrl, $fonts, $work, $filter) Copy-Item -Force -LiteralPath $src -Destination \"$work/document.$ext\"; & $soffice \"-env:UserInstallation=$profileUrl\" --headless --norestore --nologo --convert-to $filter --outdir $work \"$work/document.$ext\" | Out-Null; if (-not (Test-Path -LiteralPath \"$work/document.pdf\")) { throw 'LibreOffice could not convert this file' }",
-      }, [input, ext, soffice, fileUrl(profile), fonts, work, filter], { timeout: 180000 });
+        unix: 'cp -f "$1" "$6/document.$2" || exit 1; [ -n "$5" ] && export FONTCONFIG_FILE="$5"; "$3" -env:UserInstallation="$4" --headless --norestore --nologo --convert-to "$7" --outdir "$6" "$6/document.$2" >/dev/null 2>&1; [ -s "$6/document.$8" ] || { echo "LibreOffice could not convert this file" >&2; exit 1; }',
+        win: "param($src, $ext, $soffice, $profileUrl, $fonts, $work, $filter, $target) Copy-Item -Force -LiteralPath $src -Destination \"$work/document.$ext\"; & $soffice \"-env:UserInstallation=$profileUrl\" --headless --norestore --nologo --convert-to $filter --outdir $work \"$work/document.$ext\" | Out-Null; if (-not (Test-Path -LiteralPath \"$work/document.$target\")) { throw 'LibreOffice could not convert this file' }",
+      }, [input, ext, soffice, fileUrl(profile), fonts, work, filter, target], { timeout: 180000 });
       if (r.code !== 0) throw new Error(why(r, "LibreOffice could not convert this file"));
       const moved = await run(null, {
         unix: 'mv -f "$1" "$2"',
         win: "param($a, $b) Move-Item -Force -LiteralPath $a -Destination $b",
-      }, [`${work}/document.pdf`, out]);
-      if (moved.code !== 0) throw new Error(why(moved, "Could not store the PDF"));
+      }, [`${work}/document.${target}`, out]);
+      if (moved.code !== 0) throw new Error(why(moved, "Could not store the converted file"));
       return out;
     } finally {
       await removeLocal(work);
@@ -119,8 +128,7 @@ export function officeToPdf(input, ext, key) {
 
 // ---- rhwp ----
 
-export const RHWP_VERSION = "v0.9.1";
-const RHWP_RELEASE = `https://github.com/edwardkim/rhwp/releases/download/${RHWP_VERSION}`;
+export const RHWP_URL = "https://github.com/edwardkim/rhwp/releases";
 
 async function findRhwp() {
   const own = `${dataDir("bin")}/${localOS() === "windows" ? "rhwp.exe" : "rhwp"}`;
@@ -131,57 +139,13 @@ async function findRhwp() {
   return r?.code === 0 && r.stdout.trim() ? r.stdout.trim() : null;
 }
 
-async function rhwpAsset() {
-  const os = localOS();
-  if (os === "windows") return `rhwp-${RHWP_VERSION}-windows-x86_64.zip`;
-  const r = await run(null, { unix: "uname -m" }).catch(() => null);
-  const m = r?.stdout.trim();
-  const arch = m === "arm64" || m === "aarch64" ? "aarch64" : m === "x86_64" || m === "amd64" ? "x86_64" : null;
-  return arch && (os === "macos" || os === "linux") ? `rhwp-${RHWP_VERSION}-${os}-${arch}.tar.gz` : null;
-}
-
-// Download the pinned release, check it against SHA256SUMS.txt, keep the binary in data/docview/bin.
-export async function installRhwp() {
-  const name = await rhwpAsset();
-  if (!name) throw new Error("rhwp has no release for this computer");
-  const r = await run(null, {
-    unix: `set -e
-dir="$1"; name="$2"; base="$3"
-mkdir -p "$dir"; tmp="$dir/download"; rm -rf "$tmp"; mkdir -p "$tmp"; cd "$tmp"
-curl -fsSL -o "$name" "$base/$name"
-curl -fsSL -o sums.txt "$base/SHA256SUMS.txt"
-want=$(grep "$name\\$" sums.txt | head -n 1 | cut -d ' ' -f 1)
-if command -v shasum >/dev/null 2>&1; then have=$(shasum -a 256 "$name" | cut -d ' ' -f 1); else have=$(sha256sum "$name" | cut -d ' ' -f 1); fi
-[ -n "$want" ] && [ "$want" = "$have" ] || { echo "Checksum mismatch" >&2; exit 1; }
-tar xzf "$name"
-cp -f "$(find . -type f -name rhwp | head -n 1)" "$dir/rhwp"; chmod +x "$dir/rhwp"
-cd "$dir"; rm -rf "$tmp"`,
-    win: `param($dir, $name, $base)
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-New-Item -ItemType Directory -Force -Path $dir | Out-Null
-$tmp = Join-Path $dir 'download'; Remove-Item -Recurse -Force -LiteralPath $tmp -ErrorAction SilentlyContinue; New-Item -ItemType Directory -Force -Path $tmp | Out-Null
-Invoke-WebRequest -UseBasicParsing -Uri "$base/$name" -OutFile (Join-Path $tmp $name)
-Invoke-WebRequest -UseBasicParsing -Uri "$base/SHA256SUMS.txt" -OutFile (Join-Path $tmp 'sums.txt')
-$line = Get-Content (Join-Path $tmp 'sums.txt') | Where-Object { $_ -match ([regex]::Escape($name) + '$') } | Select-Object -First 1
-$want = ($line -split '\\s+')[0]
-$have = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $tmp $name)).Hash
-if (-not $want -or $want.ToLower() -ne $have.ToLower()) { throw 'Checksum mismatch' }
-Expand-Archive -Force -LiteralPath (Join-Path $tmp $name) -DestinationPath $tmp
-$exe = Get-ChildItem -Recurse -LiteralPath $tmp -Filter rhwp.exe | Select-Object -First 1
-Copy-Item -Force -LiteralPath $exe.FullName -Destination (Join-Path $dir 'rhwp.exe')
-Remove-Item -Recurse -Force -LiteralPath $tmp`,
-  }, [dataDir("bin"), name, RHWP_RELEASE], { timeout: 300000 });
-  if (r.code !== 0) throw new Error(why(r, "Could not install rhwp"));
-  if (!(await findRhwp())) throw new Error("rhwp was installed but can't be found");
-}
-
 // rhwp's direct PDF backend: the default SVG one draws equations as boxes.
 export function hancomToPdf(input, key) {
   const out = `${dataDir("cache")}/${key}.hwp.pdf`;
   return once(out, async () => {
     const rhwp = await findRhwp();
     if (!rhwp) {
-      const error = new Error("HWP previews use rhwp (github.com/edwardkim/rhwp, MIT), which isn't installed.");
+      const error = new Error("HWP previews use rhwp (MIT), which isn't installed. Put the rhwp binary on PATH or in ~/.config/herdr-app/data/docview/bin, then try again.");
       error.code = "need-rhwp";
       throw error;
     }

@@ -6,9 +6,12 @@
 import { View, div, svg } from "gpui-kit";
 import { Editor, EditorState, ScrollHandle, TextView, h_flex, v_flex } from "gpui-base";
 import { checking, focused, nextCommand, notify, panes, props, settings, spaces, theme, watchFolder } from "herdr";
-import { RHWP_VERSION, installRhwp } from "./convert.js";
+import { sendToAgent, trackTerminal, where } from "./agent.js";
+import { RHWP_URL } from "./convert.js";
 import { baseName, extension, isAbsolute, join, listFolder, localCopy, openLocal, saveToDownloads, statFile } from "./files.js";
-import { loadPreview, pageOf, thumbsOf } from "./preview.js";
+import { loadPreview, pageOf, pagesOf, thumbsOf } from "./preview.js";
+import { address } from "./sheet.js";
+import { SheetView } from "./sheetview.js";
 import { placement, renderStrip } from "./strip.js";
 import { Viewer } from "./viewer.js";
 
@@ -51,6 +54,8 @@ export default class DocView extends View {
     this.viewer.onFlip = (direction, cx) => this.turn(direction, cx);
     this.strip = { box: null, key: null, thumbs: null, scroll: ScrollHandle.new(), go: (page, cx) => this.go(page, cx) };
     this.focus = cx.focus_handle();
+    this.sheet = new SheetView();
+    this.agent = { terminal: null };
     this.tree = new Map();
     this.open = new Set();
     this.preview = { state: "idle" };
@@ -78,6 +83,7 @@ export default class DocView extends View {
     this.watching?.cancel();
     this.code?.release();
     this.strip.scroll.release();
+    this.sheet.release();
   }
 
   // ---- the tree ----
@@ -208,6 +214,10 @@ export default class DocView extends View {
         syntax: { keyword: t.ansi5, string: t.ansi2, comment: t.dim, function: t.ansi4, type: t.ansi3, number: t.ansi1, constant: t.ansi6 },
       });
     }
+    if (next.state === "ready" && next.kind === "sheet") {
+      this.sheet.top();
+      this.table = null;
+    }
     this.preview = next;
     this.status = null;
     cx.notify();
@@ -215,6 +225,7 @@ export default class DocView extends View {
 
   back(cx) {
     this.token++;
+    this.table = null;
     this.file = null;
     this.preview = { state: "idle" };
     this.status = null;
@@ -267,6 +278,14 @@ export default class DocView extends View {
       return;
     }
     const p = this.preview;
+    if (p.state === "ready" && p.kind === "sheet") {
+      const step = { left: [0, -1], right: [0, 1], up: [-1, 0], down: [1, 0], pageup: [-20, 0], pagedown: [20, 0], tab: [0, 1], enter: [1, 0] }[e.key];
+      if (!step) return;
+      cx.stop_propagation();
+      this.sheet.move(p.sheets[p.sheet], ...step);
+      cx.notify();
+      return;
+    }
     if (p.state !== "ready" || p.kind !== "pages") return;
     const page = {
       left: p.page - 1, up: p.page - 1, pageup: p.page - 1,
@@ -288,16 +307,37 @@ export default class DocView extends View {
       notify({ title: "Copied", body: file.path });
       return;
     }
+    if (action === "get-rhwp") {
+      cx.open_url(RHWP_URL);
+      return;
+    }
+    if (action === "retry") {
+      this.showFile(file.path, cx);
+      return;
+    }
+    if (action === "table") {
+      if (this.table) { this.preview = this.table; this.table = null; cx.notify(); }
+      return;
+    }
     if (this.busy) return;
     this.busy = action;
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        if (action === "install-rhwp") {
-          this.preview = { state: "loading", label: "Installing rhwp" };
+        if (action === "agent") {
+          const { lines, picture } = this.context();
+          await sendToAgent(this.agent.terminal, lines, picture, cx);
+        } else if (action === "pages") {
+          const sheet = this.preview;
+          this.status = "Converting with LibreOffice…";
           cx.notify();
-          await installRhwp();
-          if (this.file === file) this.pending = file.path; // opened by the next render, whose tasks redraw
+          const pages = await pagesOf(sheet.local, sheet.ext, sheet.key, { size: sheet.size });
+          if (this.file !== file) return;
+          if (await this.viewer.show({ path: pages.path, ext: "png", width: pages.width, height: pages.height }, cx, () => this.file === file)) {
+            this.table = sheet;
+            this.preview = pages;
+            await this.thumbs(pages, cx);
+          }
         } else {
           const stat = await statFile(file.on, file.path);
           if (!stat) throw new Error("This file is no longer there");
@@ -306,7 +346,6 @@ export default class DocView extends View {
           if (action === "download") notify({ title: "Downloaded", body: await saveToDownloads(local, baseName(file.path)) });
         }
       } catch (error) {
-        if (action === "install-rhwp" && this.file === file) this.preview = { state: "error", message: `Couldn't install rhwp: ${error?.message || error}`, action: "install-rhwp" };
         notify({ title: "docview", body: error?.message || String(error), level: "error" });
       } finally {
         this.busy = null;
@@ -314,6 +353,57 @@ export default class DocView extends View {
         cx.notify();
       }
     });
+  }
+
+  // What "Ask agent" sends: lines an agent reads as context, and a page picture.
+  context() {
+    const p = this.preview, file = this.file, name = baseName(file.path);
+    const head = (what) => [`[docview] ${name} — ${what}`, `file: ${file.path} (${where(file)})`];
+    if (p.kind === "pages") {
+      const sheets = this.table?.sheets;
+      const sheet = sheets?.length === p.pages ? `, sheet "${sheets[p.page - 1].name}"` : "";
+      return { lines: head(`page ${p.page} of ${p.pages}${sheet}`), picture: p.path };
+    }
+    if (p.kind === "sheet") {
+      const sheet = p.sheets[p.sheet], at = this.sheet.sel;
+      if (!at) return { lines: head(`sheet "${sheet.name}" (${sheet.rows.length} rows)`), picture: null };
+      const cell = sheet.rows[at.row]?.[at.col];
+      const lines = head(`sheet "${sheet.name}", cell ${address(at.row, at.col)}`);
+      lines.push(`value: ${cell?.text ?? "(empty)"}`);
+      if (cell?.formula) lines.push(`formula: ${cell.formula}`);
+      const header = sheet.rows[0]?.[at.col]?.text, label = sheet.rows[at.row]?.[0]?.text;
+      if (at.row > 0 && header) lines.push(`column header (${address(0, at.col)}): ${header}`);
+      if (at.col > 0 && label) lines.push(`row label (${address(at.row, 0)}): ${label}`);
+      return { lines, picture: null };
+    }
+    if (p.kind === "image") return { lines: head(`image ${p.width} × ${p.height}`), picture: null };
+    return { lines: head(p.kind), picture: null };
+  }
+
+  sheetBody(p, t) {
+    const sheet = p.sheets[p.sheet], at = this.sheet.sel;
+    const cell = at ? sheet.rows[at.row]?.[at.col] : null;
+    return v_flex().flex_1().min_h(0)
+      .child(this.sheet.render(sheet, t))
+      .when(p.sheets.length > 1, (el) => el.child(h_flex().id("docview-sheet-tabs").h(30).flex_none().px(6).gap(2).items_center()
+        .overflow_x_scrollbar().border_t(1).border_color(t.border).text_size(12)
+        .children(p.sheets.map((s, i) => div().id(`docview-sheet-tab-${i}`).px(10).h(22).flex().items_center().rounded(5).cursor_pointer()
+          .when(i === p.sheet, (el) => el.bg(t.selected).text_color(t.foreground))
+          .when(i !== p.sheet, (el) => el.text_color(t.muted).hover((s2) => s2.bg(t.hover)))
+          .on_click((_e, cx) => { this.preview = { ...p, sheet: i }; this.sheet.top(); cx.notify(); })
+          .child(s.name)))))
+      .child(h_flex().h(32).flex_none().px(10).gap(8).items_center().border_t(1).border_color(t.border).text_size(12)
+        .child(div().flex_none().font_semibold().child(at ? address(at.row, at.col) : `${sheet.rows.length} rows`))
+        .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(cell ? (cell.formula ? `${cell.text}   ${cell.formula}` : cell.text) : ""))
+        .when(Boolean(this.status), (el) => el.child(div().flex_none().text_color(t.dim).child(this.status)))
+        .when(Boolean(cell?.text), (el) => el.child(this.button("docview-copy-cell", "Copy", (cx) => { cx.write_to_clipboard(cell.text); }, t)))
+        .when(p.ext !== "csv" && p.ext !== "tsv", (el) => el.child(this.button("docview-pages", this.busy === "pages" ? "Converting…" : "Pages", (cx) => this.act("pages", cx), t)))
+        .child(this.agentButton(t)));
+  }
+
+  agentButton(t) {
+    const label = this.busy === "agent" ? "Sending…" : "Ask agent";
+    return this.button("docview-agent", label, (cx) => this.act("agent", cx), t, true);
   }
 
   // ---- drawing ----
@@ -336,16 +426,17 @@ export default class DocView extends View {
     if (p.state === "error") {
       return v_flex().flex_1().p(14).gap(10).items_start().text_color(t.dim)
         .child(div().child(p.message))
-        .when(p.action === "install-rhwp", (el) => el
-          .child(this.button("docview-install", `Install rhwp ${RHWP_VERSION}`, (cx) => this.act("install-rhwp", cx), t, true))
-          .child(div().text_size(11).child("Downloads the release from GitHub, checks its SHA-256 and keeps it in Herdr's data folder.")))
-        .when(p.action !== "install-rhwp", (el) => el.child(this.button("docview-open-instead", "Open in default app", (cx) => this.act("open", cx), t)));
+        .when(p.action === "get-rhwp", (el) => el.child(h_flex().gap(6)
+          .child(this.button("docview-get-rhwp", "rhwp on GitHub", (cx) => this.act("get-rhwp", cx), t, true))
+          .child(this.button("docview-retry", "Try again", (cx) => this.act("retry", cx), t))))
+        .when(p.action !== "get-rhwp", (el) => el.child(this.button("docview-open-instead", "Open in default app", (cx) => this.act("open", cx), t)));
     }
     if (p.kind === "markdown") {
       return v_flex().id("docview-markdown").flex_1().min_h(0).overflow_y_scrollbar().p(14)
         .child(TextView.markdown("docview-md", p.text).selectable(true));
     }
     if (p.kind === "text") return this.code ? Editor.new(this.code).flex_1().min_h(0) : div().flex_1();
+    if (p.kind === "sheet") return this.sheetBody(p, t);
     return this.picture(p, t);
   }
 
@@ -381,10 +472,13 @@ export default class DocView extends View {
           .child(scale ? `${Math.round(scale * 100)}%` : ""))
         .when(Boolean(this.status), (el) => el.child(div().min_w(0).truncate().text_color(t.dim).child(this.status)))
         .child(div().flex_1())
-        .child(div().flex_none().text_size(11).text_color(t.dim).child([bytes(p.size), p.kind === "image" ? `${p.width} × ${p.height}` : ""].filter(Boolean).join("   "))));
+        .child(div().flex_none().text_size(11).text_color(t.dim).child([bytes(p.size), p.kind === "image" ? `${p.width} × ${p.height}` : ""].filter(Boolean).join("   ")))
+        .when(Boolean(this.table), (el) => el.child(this.button("docview-table", "Table", (cx) => this.act("table", cx), t)))
+        .when(p.kind === "pages", (el) => el.child(this.agentButton(t))));
   }
 
   render(cx) {
+    trackTerminal(this.agent);
     if (this.pending) { const f = this.pending; this.pending = null; this.showFile(f, cx); }
     const t = theme();
     if (!this.fixed) {

@@ -1,4 +1,6 @@
 # Copy docview into Herdr's mods folder on Windows, then check it.
+#   -Skill   also install the docview-render agent skill into ~/.agents/skills
+param([switch]$Skill)
 $ErrorActionPreference = 'Stop'
 $repo = $PSScriptRoot
 $app = if ($env:HERDR_APP_HOME) { $env:HERDR_APP_HOME } else { Join-Path $HOME '.config\herdr-app' }
@@ -19,6 +21,13 @@ foreach ($mod in 'docview', 'docview-slots') {
     $rel = $_.FullName.Substring($dst.Length + 1)
     if (-not (Test-Path -LiteralPath (Join-Path $src $rel))) { Remove-Item -Force -LiteralPath $_.FullName; "removed mods\$mod\$rel" }
   }
+}
+if ($Skill) {
+  $skills = Join-Path $HOME '.agents\skills'
+  New-Item -ItemType Directory -Force -Path $skills | Out-Null
+  Remove-Item -Recurse -Force -LiteralPath (Join-Path $skills 'docview-render') -ErrorAction SilentlyContinue
+  Copy-Item -Recurse -LiteralPath (Join-Path $repo 'skills\docview-render') -Destination (Join-Path $skills 'docview-render')
+  "skill installed: $(Join-Path $skills 'docview-render')"
 }
 if (Get-Command herdr-app -ErrorAction SilentlyContinue) { herdr-app check (Join-Path $app 'mods\docview') }
 else { "Installed into $app\mods. Run: herdr-app check $app\mods\docview" }
