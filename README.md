@@ -2,6 +2,8 @@
 
 A [Herdr](https://herdr.dev) mod: a files panel that shows documents as pages. PDF, Word, Excel, PowerPoint and Hancom (HWP/HWPX) files open as sharp, zoomable pages with a page strip — for files on this computer and on your other machines.
 
+![docview](preview.png)
+
 - **Documents as pages**: PDFs directly; Office files (docx, xlsx, pptx, odt, …) through [LibreOffice](https://www.libreoffice.org); Hancom files (hwp, hwpx, hml) through [rhwp](https://github.com/edwardkim/rhwp). Every page, drawn at 2400 px.
 - **Page strip**: thumbnails of every page, below the page or on its left — wherever the page stays bigger.
 - **Turning and zooming**: scroll past the page edge, or ← → ↑ ↓ / PageUp / PageDown / Space / Home / End after clicking the panel; trackpad pinch or cmd/ctrl + scroll to zoom, drag to pan, double-click for fit / 100%.
@@ -26,9 +28,11 @@ Remote machines (any of the three) need nothing extra: `sh`, `dd` and `base64` o
 
 ```sh
 git clone https://github.com/gwanwoo11/herdr-docview
-cp -R herdr-docview/mods/docview herdr-docview/mods/docview-slots ~/.config/herdr-app/mods/
-herdr-app check ~/.config/herdr-app/mods/docview
+herdr-docview/install.sh
+# Windows: powershell -ExecutionPolicy Bypass -File herdr-docview\install.ps1
 ```
+
+It copies `mods/docview` and `mods/docview-slots` into Herdr's mods folder (`$HERDR_APP_HOME`, default `~/.config/herdr-app`) and runs `herdr-app check`. Run it again after `git pull` or after editing: only changed files are copied, and Herdr reloads the mod. (A symlink instead of a copy doesn't work: Herdr doesn't notice changes behind it.)
 
 Use it as the Files panel of a copy of Herdr's default layout:
 
