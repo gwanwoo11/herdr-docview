@@ -9,7 +9,7 @@ import { checking, focused, nextCommand, notify, panes, props, settings, spaces,
 import { sendToAgent, trackTerminal, where } from "./agent.js";
 import { RHWP_URL } from "./convert.js";
 import { baseName, extension, isAbsolute, join, listFolder, localCopy, openLocal, saveToDownloads, statFile } from "./files.js";
-import { loadPreview, pageOf, pagesOf, thumbsOf } from "./preview.js";
+import { cachedPageSync, loadPreview, pageOf, pagesOf, thumbsOf } from "./preview.js";
 import { address } from "./sheet.js";
 import { SheetView } from "./sheetview.js";
 import { placement, renderStrip } from "./strip.js";
@@ -288,6 +288,16 @@ export default class DocView extends View {
     if (preview.state !== "ready" || preview.kind !== "pages") return;
     if (page < 1 || page > preview.pages || page === this.targetPage()) return;
     const running = this.currentNavigation();
+    // Instant 0ms swap for already-rendered & decoded pages — avoids any blurry thumbnail flash.
+    if (!running) {
+      const cached = cachedPageSync(preview.pdf, preview.key, page, preview.pages);
+      if (cached && this.viewer?.showSyncIfReady({ path: cached.path, ext: "png", width: cached.width, height: cached.height })) {
+        this.preview = { ...preview, ...cached };
+        this.strip.scroll.scroll_to_item(page - 1);
+        cx.notify();
+        return;
+      }
+    }
     const nav = this.selectPage(page);
     if (!running) cx.spawn(async (cx) => { await this.drawRequestedPages(nav, cx); });
     cx.notify();
@@ -409,7 +419,7 @@ export default class DocView extends View {
           const sheet = this.preview;
           this.status = "Converting with LibreOffice…";
           cx.notify();
-          const pages = await pagesOf(sheet.local, sheet.ext, sheet.key, { size: sheet.size });
+          const pages = await pagesOf(sheet.local, sheet.ext, sheet.key, { size: sheet.size }, () => this.file === file);
           if (this.file !== file) return;
           if (await this.viewer.show({ path: pages.path, ext: "png", width: pages.width, height: pages.height }, cx, () => this.file === file)) {
             this.table = sheet;

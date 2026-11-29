@@ -1,18 +1,30 @@
 // The picture area: one image or one rendered page, fitted, zoomable and
-// pannable. Herdr's image() keeps every path it has drawn decoded until the
-// app quits, and redraws a rewritten file only under mods/, so each copy of
-// the panel draws through two fixed files in mods/docview-slots/: the next
-// picture is written to the hidden one, which reloads behind the shown one,
-// and they swap once the reload's blank moment has passed.
+// pannable. Cached page PNGs under appHome() (data/docview/cache/...) are
+// passed directly to image() by relative path — zero PowerShell copy overhead,
+// and returning to an already-decoded page swaps immediately. External image
+// files outside appHome() still use the two fixed slot files under
+// mods/docview-slots/.
 import { div, image } from "gpui-kit";
 import { appHome } from "herdr";
-import { copyLocal } from "./files.js";
+import { copyLocal, relAppPath } from "./files.js";
 
-const SWAP_MS = 300;
+const SWAP_MS = 85;
+const MAX_DECODED_LRU = 120;
 const MAX_ZOOM = 32;
 const SWIPE_PIXELS = 20;
 const WHEEL_LINES_PER_NOTCH = 3;
 const GESTURE_GAP_MS = 250;
+
+// Tracks app-relative paths Herdr has already decoded in this session.
+const decodedRels = new Set();
+
+function rememberDecoded(rel) {
+  decodedRels.delete(rel);
+  decodedRels.add(rel);
+  if (decodedRels.size > MAX_DECODED_LRU) {
+    decodedRels.delete(decodedRels.values().next().value);
+  }
+}
 
 export class Viewer {
   constructor(slot) {
@@ -29,9 +41,50 @@ export class Viewer {
     return this.layers[this.front];
   }
 
+  // Synchronous 0ms swap when returning to an already-decoded cached page under appHome().
+  showSyncIfReady(picture) {
+    const directRel = relAppPath(picture.path);
+    if (!directRel || !decodedRels.has(directRel)) return false;
+    const back = this.front === "a" ? "b" : "a";
+    rememberDecoded(directRel);
+    this.layers[back] = { rel: directRel, width: picture.width, height: picture.height };
+    this.front = back;
+    this.view = null;
+    this.drag = null;
+    return true;
+  }
+
   // Show a picture: { path, ext, width, height }. Resolves false if superseded.
   async show(picture, cx, alive) {
+    const directRel = relAppPath(picture.path);
     const back = this.front === "a" ? "b" : "a";
+
+    if (directRel) {
+      const cur = this.shown();
+      if (cur?.rel === directRel && cur.width === picture.width && cur.height === picture.height) {
+        this.view = null;
+        this.drag = null;
+        return true;
+      }
+      const alreadyDecoded = decodedRels.has(directRel);
+      this.layers[back] = { rel: directRel, width: picture.width, height: picture.height };
+      if (alreadyDecoded) {
+        rememberDecoded(directRel);
+        this.front = back;
+        this.view = null;
+        this.drag = null;
+        return true;
+      }
+      cx.notify();
+      await cx.sleep(SWAP_MS);
+      if (!alive()) return false;
+      rememberDecoded(directRel);
+      this.front = back;
+      this.view = null;
+      this.drag = null;
+      return true;
+    }
+
     const rel = `mods/docview-slots/v${this.slot}${back}.${picture.ext}`;
     await copyLocal(picture.path, `${appHome()}/${rel}`);
     if (!alive()) return false;

@@ -1,37 +1,91 @@
 // Documents to PDF on this computer: Office files through LibreOffice, Hancom
-// files through rhwp. One conversion at a time, cached by the file's key.
+// files through rhwp. Cached by the file's key, with per-engine queues, cached
+// tool lookup, fast fs/promises app-home checks, and stale cancellation.
 import { mkdir, writeFile } from "fs/promises";
 import { home } from "herdr";
-import { dataDir, removeLocal, statFile } from "./files.js";
+import { dataDir, existsApp, removeAppPath } from "./files.js";
 import { localOS, run, why } from "./sys.js";
 
 export const OFFICE = new Set(["doc", "docx", "docm", "dot", "dotx", "rtf", "odt", "xls", "xlsx", "xlsm", "xlsb", "ods", "ppt", "pptx", "pptm", "pps", "ppsx", "odp"]);
 export const HANCOM = new Set(["hwp", "hwpx", "hml"]);
 const SHEETS = new Set(["xls", "xlsx", "xlsm", "xlsb", "ods"]);
 
-let queue = Promise.resolve();
+// ---- Per-engine bounded concurrency pool (newest-first, stale-cancellable) ----
+
+function createPool(limit) {
+  let active = 0;
+  const waiting = [];
+
+  function drain() {
+    while (active < limit && waiting.length > 0) {
+      const next = waiting.pop();
+      if (next.alive && !next.alive()) {
+        const err = new Error("Cancelled");
+        err.code = "cancelled";
+        next.reject(err);
+        continue;
+      }
+      active++;
+      Promise.resolve()
+        .then(() => next.work())
+        .then(next.resolve, next.reject)
+        .finally(() => {
+          active--;
+          drain();
+        });
+    }
+  }
+
+  return {
+    run(work, alive = null) {
+      return new Promise((resolve, reject) => {
+        waiting.push({ work, alive, resolve, reject });
+        drain();
+      });
+    },
+  };
+}
+
+const loPool = createPool(1);
+const rhwpPool = createPool(2);
 const jobs = new Map();
 
-function once(out, work) {
+function dedupe(out, work) {
   if (!jobs.has(out)) {
-    const job = (queue = queue.catch(() => {}).then(async () => {
-      const have = await statFile(null, out);
-      return have?.size > 0 ? out : work();
-    }));
+    const job = (async () => {
+      if (await existsApp(out)) return out;
+      return work();
+    })();
     jobs.set(out, job);
-    job.then(() => jobs.delete(out), () => jobs.delete(out));
+    const clear = () => { if (jobs.get(out) === job) jobs.delete(out); };
+    job.then(clear, clear);
   }
   return jobs.get(out);
+}
+
+// ---- Tool lookup caches ----
+
+let sofficeCache = { checked: false, path: null, at: 0 };
+let rhwpPathCache = null;
+
+export function resetToolCache() {
+  sofficeCache = { checked: false, path: null, at: 0 };
+  rhwpPathCache = null;
 }
 
 // ---- LibreOffice ----
 
 async function findSoffice() {
+  if (sofficeCache.checked && (sofficeCache.path || Date.now() - sofficeCache.at < 60000)) {
+    return sofficeCache.path;
+  }
   const r = await run(null, {
     unix: 'for p in "/Applications/LibreOffice.app/Contents/MacOS/soffice" "$1/Applications/LibreOffice.app/Contents/MacOS/soffice"; do [ -x "$p" ] && { printf %s "$p"; exit 0; }; done; command -v soffice || command -v libreoffice',
     win: "$c = @(\"$env:ProgramFiles\\LibreOffice\\program\\soffice.com\", \"${env:ProgramFiles(x86)}\\LibreOffice\\program\\soffice.com\") + @((Get-Command soffice.com, soffice -ErrorAction SilentlyContinue).Source); $p = $c | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1; if ($p) { [Console]::Out.Write($p) } else { exit 1 }",
   }, [home()]).catch(() => null);
-  return r?.code === 0 && r.stdout.trim() ? r.stdout.trim() : null;
+  const path = r?.code === 0 && r.stdout.trim() ? r.stdout.trim() : null;
+  sofficeCache = { checked: true, path, at: Date.now() };
+  return path;
 }
 
 function xml(text) {
@@ -79,18 +133,18 @@ function fileUrl(path) {
   return /^[A-Za-z]:/.test(p) ? `file:///${p}` : `file://${p}`;
 }
 
-export function officeToPdf(input, ext, key) {
-  return officeTo(input, ext, key, "pdf");
+export function officeToPdf(input, ext, key, alive = null) {
+  return officeTo(input, ext, key, "pdf", alive);
 }
 
 // Spreadsheets as HTML: every sheet in order, with names, shown values, alignment and formulas.
-export function sheetToHtml(input, ext, key) {
-  return officeTo(input, ext, key, "html");
+export function sheetToHtml(input, ext, key, alive = null) {
+  return officeTo(input, ext, key, "html", alive);
 }
 
-function officeTo(input, ext, key, target) {
+function officeTo(input, ext, key, target, alive = null) {
   const out = `${dataDir("cache")}/${key}.office.${target}`;
-  return once(out, async () => {
+  return dedupe(out, () => loPool.run(async () => {
     const soffice = await findSoffice();
     if (!soffice) {
       const error = new Error("Office previews need LibreOffice (libreoffice.org), which isn't installed.");
@@ -101,29 +155,24 @@ function officeTo(input, ext, key, target) {
     const profile = `${lo}/profile`;
     await mkdir(`${profile}/user`, { recursive: true });
     const registry = `${profile}/user/registrymodifications.xcu`;
-    if (!(await statFile(null, registry))) await writeFile(registry, CJK_LOCALE);
+    if (!(await existsApp(registry))) await writeFile(registry, CJK_LOCALE);
     const fonts = localOS() === "macos" ? `${lo}/fonts.conf` : "";
-    if (fonts) await writeFile(fonts, macFonts(lo, soffice));
+    if (fonts && !(await existsApp(fonts))) await writeFile(fonts, macFonts(lo, soffice));
     const work = `${dataDir("cache")}/${key}.work`;
-    await removeLocal(work);
+    await removeAppPath(work);
     await mkdir(work, { recursive: true });
     try {
       const filter = target === "html" ? "html" : SHEETS.has(ext) ? 'pdf:calc_pdf_Export:{"SinglePageSheets":{"type":"boolean","value":"true"}}' : "pdf";
       const r = await run(null, {
-        unix: 'cp -f "$1" "$6/document.$2" || exit 1; [ -n "$5" ] && export FONTCONFIG_FILE="$5"; "$3" -env:UserInstallation="$4" --headless --norestore --nologo --convert-to "$7" --outdir "$6" "$6/document.$2" >/dev/null 2>&1; [ -s "$6/document.$8" ] || { echo "LibreOffice could not convert this file" >&2; exit 1; }',
-        win: "param($src, $ext, $soffice, $profileUrl, $fonts, $work, $filter, $target) Copy-Item -Force -LiteralPath $src -Destination \"$work/document.$ext\"; & $soffice \"-env:UserInstallation=$profileUrl\" --headless --norestore --nologo --convert-to $filter --outdir $work \"$work/document.$ext\" | Out-Null; if (-not (Test-Path -LiteralPath \"$work/document.$target\")) { throw 'LibreOffice could not convert this file' }",
-      }, [input, ext, soffice, fileUrl(profile), fonts, work, filter, target], { timeout: 180000 });
+        unix: 'cp -f "$1" "$6/document.$2" || exit 1; [ -n "$5" ] && export FONTCONFIG_FILE="$5"; "$3" -env:UserInstallation="$4" --headless --norestore --nologo --convert-to "$7" --outdir "$6" "$6/document.$2" >/dev/null 2>&1; [ -s "$6/document.$8" ] || { echo "LibreOffice could not convert this file" >&2; exit 1; }; mv -f "$6/document.$8" "$9"',
+        win: "param($src, $ext, $soffice, $profileUrl, $fonts, $work, $filter, $target, $out) Copy-Item -Force -LiteralPath $src -Destination \"$work/document.$ext\"; & $soffice \"-env:UserInstallation=$profileUrl\" --headless --norestore --nologo --convert-to $filter --outdir $work \"$work/document.$ext\" | Out-Null; if (-not (Test-Path -LiteralPath \"$work/document.$target\")) { throw 'LibreOffice could not convert this file' }; Move-Item -Force -LiteralPath \"$work/document.$target\" -Destination $out",
+      }, [input, ext, soffice, fileUrl(profile), fonts, work, filter, target, out], { timeout: 180000 });
       if (r.code !== 0) throw new Error(why(r, "LibreOffice could not convert this file"));
-      const moved = await run(null, {
-        unix: 'mv -f "$1" "$2"',
-        win: "param($a, $b) Move-Item -Force -LiteralPath $a -Destination $b",
-      }, [`${work}/document.${target}`, out]);
-      if (moved.code !== 0) throw new Error(why(moved, "Could not store the converted file"));
       return out;
     } finally {
-      await removeLocal(work);
+      await removeAppPath(work);
     }
-  });
+  }, alive));
 }
 
 // ---- rhwp ----
@@ -131,18 +180,25 @@ function officeTo(input, ext, key, target) {
 export const RHWP_URL = "https://github.com/edwardkim/rhwp/releases";
 
 async function findRhwp() {
+  if (rhwpPathCache) return rhwpPathCache;
   const own = `${dataDir("bin")}/${localOS() === "windows" ? "rhwp.exe" : "rhwp"}`;
+  if (await existsApp(own)) {
+    rhwpPathCache = own;
+    return own;
+  }
   const r = await run(null, {
     unix: 'for p in "$1" "$2/.cargo/bin/rhwp" /opt/homebrew/bin/rhwp /usr/local/bin/rhwp; do [ -x "$p" ] && { printf %s "$p"; exit 0; }; done; command -v rhwp',
     win: "param($own) $p = @($own) + @((Get-Command rhwp -ErrorAction SilentlyContinue).Source) | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1; if ($p) { [Console]::Out.Write($p) } else { exit 1 }",
   }, [own, home()]).catch(() => null);
-  return r?.code === 0 && r.stdout.trim() ? r.stdout.trim() : null;
+  const path = r?.code === 0 && r.stdout.trim() ? r.stdout.trim() : null;
+  if (path) rhwpPathCache = path;
+  return path;
 }
 
 // rhwp's direct PDF backend: the default SVG one draws equations as boxes.
-export function hancomToPdf(input, key) {
+export function hancomToPdf(input, key, alive = null) {
   const out = `${dataDir("cache")}/${key}.hwp.pdf`;
-  return once(out, async () => {
+  return dedupe(out, () => rhwpPool.run(async () => {
     const rhwp = await findRhwp();
     if (!rhwp) {
       const error = new Error("HWP previews use rhwp (MIT), which isn't installed. Put the rhwp binary on PATH or in ~/.config/herdr-app/data/docview/bin, then try again.");
@@ -155,5 +211,5 @@ export function hancomToPdf(input, key) {
     }, [rhwp, input, out], { timeout: 180000 });
     if (r.code !== 0) throw new Error(why(r, "rhwp could not convert this file"));
     return out;
-  });
+  }, alive));
 }

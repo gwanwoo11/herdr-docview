@@ -3,9 +3,16 @@
 // Remote bytes travel as base64 text (herdr-core's exec output is a UTF-8
 // string, cut at 8 MiB), one chunk per call, and are decoded on this computer.
 import { createHash } from "crypto";
-import { mkdir } from "fs/promises";
+import * as fsp from "fs/promises";
+import { mkdir, readdir, rmdir, unlink } from "fs/promises";
 import { appHome, home } from "herdr";
 import { localOS, osOf, psArgs, run, why } from "./sys.js";
+
+export async function pathExists(path) {
+  if (typeof fsp.exists === "function") return fsp.exists(path).catch(() => false);
+  if (typeof fsp.access === "function") return fsp.access(path).then(() => true, () => false);
+  return false;
+}
 
 export const PREVIEW_LIMIT = 300 * 1000 * 1000;
 // Remote bytes come through `hc exec` run on this computer, its output going
@@ -27,9 +34,61 @@ function hcToFile(machine, argv, out) {
   }, [out, machine, ...argv], { timeout: 120000 });
 }
 const MAX_ENTRIES = 1000;
+const STAT_TTL_MS = 4000;
+const statCache = new Map();
 
 export function dataDir(name) {
   return `${appHome()}/data/docview/${name}`;
+}
+
+function normSlash(p) {
+  return String(p ?? "").replace(/\\/g, "/").replace(/\/+$/, "");
+}
+
+// Relative path under appHome() (e.g. "data/docview/cache/foo.png"), or null if outside.
+export function relAppPath(path) {
+  const base = normSlash(appHome());
+  const full = normSlash(path);
+  if (!base || !full) return null;
+  const win = localOS() === "windows";
+  const bCmp = win ? base.toLowerCase() : base;
+  const fCmp = win ? full.toLowerCase() : full;
+  if (fCmp.startsWith(`${bCmp}/`)) return full.slice(base.length + 1);
+  return null;
+}
+
+export function isInAppHome(path) {
+  return relAppPath(path) !== null;
+}
+
+// Fast existence check: uses fs/promises.exists (0ms, no PowerShell) inside appHome().
+export async function existsApp(path) {
+  if (isInAppHome(path)) {
+    return pathExists(path);
+  }
+  const st = await statFile(null, path);
+  return Boolean(st && (st.dir || st.size > 0));
+}
+
+// Fast recursive remove inside appHome() using fs/promises (no PowerShell).
+export async function removeAppPath(path) {
+  if (!isInAppHome(path)) return removeLocal(path);
+  try {
+    if (!(await pathExists(path))) return;
+    try {
+      await unlink(path);
+      return;
+    } catch { /* likely a directory */ }
+    const entries = await readdir(path, { withFileTypes: true }).catch(() => null);
+    if (entries) {
+      for (const e of entries) {
+        await removeAppPath(`${path}/${e.name}`);
+      }
+      await rmdir(path).catch(() => {});
+      return;
+    }
+  } catch { /* fall through */ }
+  await removeLocal(path);
 }
 
 export function baseName(path) {
@@ -71,16 +130,32 @@ export async function listFolder(on, path) {
   return out.sort((a, b) => (a.dir === b.dir ? a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" }) : a.dir ? -1 : 1));
 }
 
-// { size, mtime, dir } or null when it isn't there.
-export async function statFile(on, path) {
+// { size, mtime, dir } or null when it isn't there. Memoized briefly to avoid
+// redundant PowerShell spawns when reopening / switching back to a file.
+export async function statFile(on, path, { fresh = false } = {}) {
+  const cacheKey = `${on ?? ""}\0${path}`;
+  if (!fresh) {
+    const hit = statCache.get(cacheKey);
+    if (hit && Date.now() - hit.at < STAT_TTL_MS) return hit.val;
+  }
   const r = await run(on, {
     unix: '[ -e "$1" ] || exit 1; if [ -d "$1" ]; then echo "d 0 0"; else s=$(stat -c "%s %Y" "$1" 2>/dev/null || stat -f "%z %m" "$1") || exit 1; echo "f $s"; fi',
     win: "param($p) if (-not (Test-Path -LiteralPath $p)) { exit 1 }; $i = Get-Item -LiteralPath $p -Force; if ($i.PSIsContainer) { 'd 0 0' } else { \"f $($i.Length) $([DateTimeOffset]::new($i.LastWriteTimeUtc).ToUnixTimeSeconds())\" }",
   }, [path]).catch(() => null);
-  if (!r || r.code !== 0) return null;
+  if (!r || r.code !== 0) {
+    statCache.delete(cacheKey);
+    return null;
+  }
   const [kind, size, mtime] = r.stdout.trim().split(/\s+/);
   if (!Number.isFinite(Number(size))) return null;
-  return { dir: kind === "d", size: Number(size), mtime: Number(mtime) };
+  const val = { dir: kind === "d", size: Number(size), mtime: Number(mtime) };
+  statCache.set(cacheKey, { val, at: Date.now() });
+  if (statCache.size > 400) statCache.delete(statCache.keys().next().value);
+  return val;
+}
+
+export function invalidateStat(on, path) {
+  statCache.delete(`${on ?? ""}\0${path}`);
 }
 
 export async function copyLocal(from, to) {
@@ -89,9 +164,11 @@ export async function copyLocal(from, to) {
     win: "param($from, $to) Copy-Item -Force -LiteralPath $from -Destination \"$to.tmp\"; Move-Item -Force -LiteralPath \"$to.tmp\" -Destination $to",
   }, [from, to]);
   if (r.code !== 0) throw new Error(why(r, "Could not copy the file"));
+  invalidateStat(null, to);
 }
 
 export async function removeLocal(path) {
+  invalidateStat(null, path);
   await run(null, {
     unix: 'rm -rf -- "$1"',
     win: "param($p) Remove-Item -Recurse -Force -LiteralPath $p -ErrorAction SilentlyContinue",
@@ -113,12 +190,14 @@ export async function localCopy(source, stat, onProgress, limit = PREVIEW_LIMIT)
   const key = keyOf(source, stat);
   const cache = dataDir("cache");
   const out = `${cache}/${key}${ext ? "." + ext : ""}`;
-  const have = await statFile(null, out);
-  if (have && have.size === stat.size) return out;
+  if (await existsApp(out)) {
+    const have = await statFile(null, out);
+    if (have && have.size === stat.size) return out;
+  }
   if (!fetching.has(out)) {
     const job = (async () => {
       const parts = `${out}.parts`;
-      await removeLocal(parts);
+      await removeAppPath(parts);
       await mkdir(parts, { recursive: true });
       const remoteOS = await osOf(source.on);
       for (let offset = 0, index = 0; offset < stat.size; offset += CHUNK, index++) {
@@ -126,7 +205,7 @@ export async function localCopy(source, stat, onProgress, limit = PREVIEW_LIMIT)
           ? ["powershell", ...psArgs(READ_WIN, [source.path, offset, CHUNK].map(String))]
           : ["sh", "-c", READ_UNIX, "docview", source.path, String(offset / BLOCK), String(CHUNK / BLOCK)];
         const r = await hcToFile(source.on, argv, `${parts}/${index}`);
-        const part = await statFile(null, `${parts}/${index}`);
+        const part = await statFile(null, `${parts}/${index}`, { fresh: true });
         if (r.code !== 0 || !(part?.size > 0)) throw new Error(why(r, `Could not read the file${remoteOS === "windows" ? "" : " (needs sh, dd and base64 there)"}`));
         onProgress?.(Math.min(stat.size, offset + CHUNK), stat.size);
       }
@@ -135,7 +214,7 @@ export async function localCopy(source, stat, onProgress, limit = PREVIEW_LIMIT)
         win: "param($out, $dir) $fs = [IO.File]::Create(\"$out.tmp\"); try { $i = 0; while (Test-Path -LiteralPath \"$dir/$i\") { $b = [Convert]::FromBase64String([IO.File]::ReadAllText(\"$dir/$i\")); $fs.Write($b, 0, $b.Length); $i++ } } finally { $fs.Close() }; Move-Item -Force -LiteralPath \"$out.tmp\" -Destination $out; Remove-Item -Recurse -Force -LiteralPath $dir",
       }, [out, parts], { timeout: 180000 });
       if (r.code !== 0) throw new Error(why(r, "Could not store the file"));
-      const got = await statFile(null, out);
+      const got = await statFile(null, out, { fresh: true });
       if (!got || got.size !== stat.size) throw new Error("The copy doesn't match the file's size");
       pruneCache();
       return out;
