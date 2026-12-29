@@ -1,5 +1,7 @@
 # herdr-docview
 
+> **This repository has moved.** docview is now part of [herdr-orchestrator](https://github.com/gwanwoo11/herdr-orchestrator), which has the current version. The installers here stop with an error, because this older copy would overwrite it.
+
 A [Herdr](https://herdr.dev) mod: a files panel that shows documents as pages and spreadsheets as tables, and hands what you're looking at to your coding agent. PDF, Word, PowerPoint and Hancom (HWP/HWPX) files open as sharp, zoomable pages with a page strip; Excel, OpenDocument and CSV files as a grid with sheet tabs — for files on this computer and on your other machines.
 
 ![docview](preview.png)
@@ -29,28 +31,15 @@ Remote machines (any of the three) need nothing extra: `sh`, `dd` and `base64` o
 
 ## Install
 
-```sh
-git clone https://github.com/gwanwoo11/herdr-docview
-herdr-docview/install.sh            # add --skill to install the agent skill too
-# Windows: powershell -ExecutionPolicy Bypass -File herdr-docview\install.ps1 [-Skill]
-```
+Install [herdr-orchestrator](https://github.com/gwanwoo11/herdr-orchestrator#install). It includes docview, the `docview-render` skill and a layout that uses docview as the Files panel.
 
-It copies `mods/docview` and `mods/docview-slots` into Herdr's mods folder (`$HERDR_APP_HOME`, default `~/.config/herdr-app`) and runs `herdr-app check`. Run it again after `git pull` or after editing: only changed files are copied, and Herdr reloads the mod. (A symlink instead of a copy doesn't work: Herdr doesn't notice changes behind it.)
-
-Use it as the Files panel of a copy of Herdr's default layout:
-
-```sh
-herdr-app do layout.clone '{"name":"main","as":"main-docview"}'
-sed -i '' 's/"mod": "files"$/"mod": "docview"/' ~/.config/herdr-app/layouts/main-docview.json   # GNU sed: sed -i
-```
-
-The tab bar's Files button now opens docview; `ctrl-shift-l` switches layouts back. Or open it beside a terminal:
+To open docview beside a terminal:
 
 ```sh
 herdr-app do pane.split '{"direction":"right","mod":"docview","props":{"file":"report.hwp"}}'
 ```
 
-`props`: `file` (relative to the focused terminal's folder, or absolute), `folder`, and `on` (a machine name) pin the panel; without them it follows the focused terminal.
+`props`: `file` (relative to the focused terminal's folder, or absolute), `folder`, and `on` (a machine name) pin the panel. Without them it follows the focused terminal.
 
 ### Optional tools
 
@@ -59,7 +48,7 @@ herdr-app do pane.split '{"direction":"right","mod":"docview","props":{"file":"r
 
 ## Agent skill
 
-`./install.sh --skill` copies `skills/docview-render` to `~/.agents/skills/` (read by pi and other Agent Skills tools; or `npx skills add gwanwoo11/herdr-docview`). An agent can then run
+The herdr-orchestrator installer copies `docview-render` to `~/.agents/skills/`. An agent can then run
 
 ```sh
 ~/.agents/skills/docview-render/scripts/render.sh deck.pptx --out /tmp/deck-pages
